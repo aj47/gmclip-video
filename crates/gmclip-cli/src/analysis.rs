@@ -2,6 +2,12 @@
 //! (gmclip-analysis) and ML (gmclip-ml: Parakeet TDT, Silero VAD, the edge arbiter) over
 //! audio decoded by gmclip-media's demuxers and AAC decoder.
 //!
+//! Speech is heard by the platform's engine (decision 0060, `gmclip_ml::engine`): on
+//! macOS on Apple Silicon Parakeet on CoreML in the `gmclip-asr-coreml` helper process,
+//! with the ONNX engine as the fallback when CoreML is not ready; elsewhere Parakeet on
+//! ONNX Runtime. `GMCLIP_ASR_ENGINE=coreml|onnx` names one. The VAD and the arbiter run
+//! on ONNX Runtime on every platform.
+//!
 //! Everything runs on the voice track at 16 kHz mono (`pcm::voice_16k`); loudness runs
 //! on the native samples. Long sources decode in 30 s chunks (each resampled with a
 //! 50 ms margin on both sides, so the chunk joins are seamless).
@@ -32,7 +38,11 @@ use gmclip_media::backend::SampleSource;
 use gmclip_media::demux::io::{ByteSource, FileSource};
 use gmclip_media::demux::{self, Codec, TrackKind};
 use gmclip_media::index::SampleIdx;
-use gmclip_ml::models::{ModelCache, PARAKEET_TDT_V3_INT8, SILERO_VAD_V6_2_1};
+use gmclip_ml::coreml::{self, CoremlParakeetAsr};
+use gmclip_ml::engine::{self, Engine};
+use gmclip_ml::models::{
+    ModelCache, PARAKEET_TDT_V3_COREML, PARAKEET_TDT_V3_INT8, SILERO_VAD_V6_2_1,
+};
 use gmclip_ml::parakeet::{ParakeetAsr, ParakeetOptions};
 use gmclip_ml::runtime::OrtRuntime;
 use gmclip_ml::vad::{SileroVad, VadParams};
@@ -50,13 +60,36 @@ fn failed(e: impl std::fmt::Display) -> HostError {
     HostError::Failed(e.to_string().chars().take(120).collect())
 }
 
+/// No speech model: what a machine says before its first download.
+const MODEL_MISSING: &str = "the speech model is not installed (gmclip downloads it on first use; dev: tools/fetch_models.sh)";
+/// The CoreML model set is there and the helper that runs it is not.
+const HELPER_MISSING: &str = "the speech model is installed but its CoreML helper (gmclip-asr-coreml) is not beside gmclip (dev: tools/build_asr_helper.sh)";
+/// The ONNX engine was asked for by name on a Mac, where it is not what a download brings.
+const ONNX_MISSING: &str = "the ONNX speech engine is not installed: its models or ONNX Runtime are missing (GMCLIP_ASR_ENGINE=onnx; dev: tools/fetch_models.sh)";
+const COREML_ELSEWHERE: &str = "the CoreML speech engine runs on macOS on Apple Silicon only";
+/// The arbiter runs on the ONNX files whichever engine hears the speech.
+const ARBITER_MISSING: &str = "the word-edge arbiter needs the ONNX speech models and ONNX Runtime, which are not installed (dev: tools/fetch_models.sh)";
+
 fn ml_err(e: MlError) -> HostError {
     match e {
-        MlError::ModelMissing(_) => HostError::Unsupported(
-            "the speech model is not installed (gmclip downloads it on first use; dev: tools/fetch_models.sh)",
-        ),
+        MlError::ModelMissing(_) => HostError::Unsupported(MODEL_MISSING),
         MlError::Cancelled => HostError::Failed("cancelled".into()),
         other => failed(other),
+    }
+}
+
+/// Why `engine` cannot hear, in words that are true of that engine.
+fn engine_err(engine: Engine, e: MlError) -> HostError {
+    match (engine, e) {
+        (Engine::Coreml, MlError::ModelMissing(n)) if n == coreml::HELPER_NAME => {
+            HostError::Unsupported(HELPER_MISSING)
+        }
+        (Engine::Coreml, MlError::Unsupported(_)) => HostError::Unsupported(COREML_ELSEWHERE),
+        // where ONNX is the platform's engine, a download brings it
+        (Engine::Onnx, MlError::ModelMissing(_)) if Engine::platform_default() != Engine::Onnx => {
+            HostError::Unsupported(ONNX_MISSING)
+        }
+        (_, e) => ml_err(e),
     }
 }
 
@@ -379,7 +412,12 @@ fn native(a: &AudioSource, from: Flicks, to: Flicks) -> Result<(Vec<f32>, usize,
 pub struct CliAnalysis {
     /// The model cache root (`None` = the OS cache, `~/Library/Caches/gmclip`).
     models: Option<PathBuf>,
-    asr: Mutex<Option<Arc<ParakeetAsr>>>,
+    /// The speech engine to use, and no other (`None` = `GMCLIP_ASR_ENGINE`, else the
+    /// platform's with its fallback).
+    engine: Option<Engine>,
+    /// The CoreML helper (`None` = `GMCLIP_ASR_COREML_HELPER`, else beside the executable).
+    helper: Option<PathBuf>,
+    asr: Mutex<Option<Arc<dyn Asr>>>,
     aligner: Mutex<Option<Arc<gmclip_ml::tdt::TdtAligner>>>,
     /// Voice kept from transcriptions for the analysis after them (D.02).
     taps: Mutex<std::collections::HashMap<TapKey, VoiceTap>>,
@@ -398,6 +436,8 @@ impl CliAnalysis {
     pub fn new() -> CliAnalysis {
         CliAnalysis {
             models: None,
+            engine: None,
+            helper: None,
             asr: Mutex::new(None),
             aligner: Mutex::new(None),
             taps: Mutex::new(std::collections::HashMap::new()),
@@ -409,10 +449,22 @@ impl CliAnalysis {
     pub fn with_models(root: PathBuf) -> CliAnalysis {
         CliAnalysis {
             models: Some(root),
-            asr: Mutex::new(None),
-            aligner: Mutex::new(None),
-            taps: Mutex::new(std::collections::HashMap::new()),
+            ..CliAnalysis::new()
         }
+    }
+
+    /// Hears with `engine` or not at all, whatever `GMCLIP_ASR_ENGINE` says.
+    #[cfg(all(test, target_os = "macos"))]
+    pub fn with_engine(mut self, engine: Engine) -> CliAnalysis {
+        self.engine = Some(engine);
+        self
+    }
+
+    /// The CoreML helper at `helper`, wherever the executable is.
+    #[cfg(all(test, target_os = "macos"))]
+    pub fn with_helper(mut self, helper: PathBuf) -> CliAnalysis {
+        self.helper = Some(helper);
+        self
     }
 
     fn cache(&self) -> Result<ModelCache, HostError> {
@@ -424,46 +476,115 @@ impl CliAnalysis {
     }
 
     /// The ASR, loaded once.
-    pub fn asr(&self) -> Result<Arc<ParakeetAsr>, HostError> {
+    pub fn asr(&self) -> Result<Arc<dyn Asr>, HostError> {
         self.asr_until(&AtomicBool::new(false))
     }
 
     /// [`CliAnalysis::asr`] for a job: a cancel stops the model's pin check (seconds on
-    /// its 640 MB) and skips the load, so quitting does not wait for them.
-    pub fn asr_until(&self, cancel: &AtomicBool) -> Result<Arc<ParakeetAsr>, HostError> {
+    /// its hundreds of MB) and skips the load, so quitting does not wait for them.
+    ///
+    /// The engine is the platform's (decision 0060): CoreML on a Mac with Apple Silicon
+    /// when its helper is there and its model set verifies, else the ONNX engine when
+    /// that one is whole; ONNX elsewhere. When neither can hear, the reason given is the
+    /// first engine's. An engine named by `GMCLIP_ASR_ENGINE` is used or fails.
+    pub fn asr_until(&self, cancel: &AtomicBool) -> Result<Arc<dyn Asr>, HostError> {
         let mut g = self.asr.lock().map_err(|_| failed("asr lock"))?;
         if let Some(a) = g.as_ref() {
             return Ok(Arc::clone(a));
         }
-        let stopped = || HostError::Failed("cancelled".into());
         let cache = self.cache()?;
-        let model =
-            match cache.verify_until(&PARAKEET_TDT_V3_INT8, &|| cancel.load(Ordering::Relaxed)) {
-                Err(MlError::Cancelled) => return Err(stopped()),
-                r => r.map_err(ml_err)?,
-            };
-        if cancel.load(Ordering::Relaxed) {
-            return Err(stopped());
-        }
-        let rt = OrtRuntime::init(&cache).map_err(ml_err)?;
-        let a =
-            Arc::new(ParakeetAsr::load(rt, &model, ParakeetOptions::default()).map_err(ml_err)?);
+        let forced = match self.engine {
+            Some(e) => Some(e),
+            None => engine::forced().map_err(ml_err)?,
+        };
+        let plan = engine::plan(forced);
+        let a = match self.load_engine(plan.first, &cache, cancel) {
+            Ok(a) => a,
+            Err(MlError::Cancelled) => return Err(ml_err(MlError::Cancelled)),
+            Err(first) => match plan.fallback.map(|f| self.load_engine(f, &cache, cancel)) {
+                Some(Ok(a)) => a,
+                Some(Err(MlError::Cancelled)) => return Err(ml_err(MlError::Cancelled)),
+                Some(Err(_)) | None => return Err(engine_err(plan.first, first)),
+            },
+        };
         *g = Some(Arc::clone(&a));
         Ok(a)
     }
 
-    /// The forced aligner behind the arbiter (decision 0006), loaded once.
+    fn load_engine(
+        &self,
+        engine: Engine,
+        cache: &ModelCache,
+        cancel: &AtomicBool,
+    ) -> Result<Arc<dyn Asr>, MlError> {
+        let stop = || cancel.load(Ordering::Relaxed);
+        let a: Arc<dyn Asr> = match engine {
+            Engine::Coreml => {
+                if !coreml::supported_here() {
+                    return Err(MlError::Unsupported(COREML_ELSEWHERE));
+                }
+                let helper = match &self.helper {
+                    Some(h) => coreml::check_helper(h),
+                    None => coreml::helper_path(),
+                };
+                let helper = match helper {
+                    Ok(h) => h,
+                    // which piece to name: the model set first (a download brings it),
+                    // the helper once the set is there. A look, not a check: nothing loads.
+                    Err(MlError::ModelMissing(_))
+                        if !cache.looks_installed(&PARAKEET_TDT_V3_COREML) =>
+                    {
+                        return Err(MlError::ModelMissing(PARAKEET_TDT_V3_COREML.id.into()));
+                    }
+                    Err(e) => return Err(e),
+                };
+                let model = cache.verify_until(&PARAKEET_TDT_V3_COREML, &stop)?;
+                if stop() {
+                    return Err(MlError::Cancelled);
+                }
+                Arc::new(CoremlParakeetAsr::new(&helper, &model)?)
+            }
+            Engine::Onnx => {
+                // the runtime first: it is the small one, and the one a Mac may lack
+                if let Some(ort) = gmclip_ml::runtime::platform_entry()
+                    && !cache.looks_installed(ort)
+                {
+                    return Err(MlError::ModelMissing(ort.id.into()));
+                }
+                let model = cache.verify_until(&PARAKEET_TDT_V3_INT8, &stop)?;
+                if stop() {
+                    return Err(MlError::Cancelled);
+                }
+                let rt = OrtRuntime::init(cache)?;
+                Arc::new(ParakeetAsr::load(rt, &model, ParakeetOptions::default())?)
+            }
+        };
+        Ok(a)
+    }
+
+    /// The forced aligner behind the arbiter (decision 0006), loaded once. It runs on the
+    /// ONNX files and ONNX Runtime whichever engine hears the speech (decision 0060).
     fn aligner(&self) -> Result<Arc<gmclip_ml::tdt::TdtAligner>, HostError> {
         let mut g = self.aligner.lock().map_err(|_| failed("aligner lock"))?;
         if let Some(a) = g.as_ref() {
             return Ok(Arc::clone(a));
         }
         let cache = self.cache()?;
-        let asr = cache.verify(&PARAKEET_TDT_V3_INT8).map_err(ml_err)?;
+        let missing = |e: MlError| match e {
+            MlError::ModelMissing(_) => HostError::Unsupported(ARBITER_MISSING),
+            other => ml_err(other),
+        };
+        // the runtime first: without it there is no use in hashing 700 MB of models
+        if let Some(ort) = gmclip_ml::runtime::platform_entry()
+            && !cache.looks_installed(ort)
+        {
+            return Err(HostError::Unsupported(ARBITER_MISSING));
+        }
+        let asr = cache.verify(&PARAKEET_TDT_V3_INT8).map_err(missing)?;
         let al = cache
             .verify(&gmclip_ml::models::PARAKEET_ALIGNER)
-            .map_err(ml_err)?;
-        let rt = OrtRuntime::init(&cache).map_err(ml_err)?;
+            .map_err(missing)?;
+        let rt = OrtRuntime::init(&cache).map_err(missing)?;
         let a = Arc::new(gmclip_ml::tdt::TdtAligner::load(rt, &asr, &al, 4).map_err(ml_err)?);
         *g = Some(Arc::clone(&a));
         Ok(a)
@@ -1585,11 +1706,43 @@ mod tests {
             .blob_summary("energy_20ms", &e.body, Flicks(0), Flicks(2 * SEC), 50)
             .unwrap();
         assert!(v["points"].as_array().unwrap().len() <= 50);
-        // ASR is Unsupported, with the reason
-        assert!(matches!(
-            an.transcribe(&a, None, &never),
-            Err(HostError::Unsupported(_))
-        ));
+        // ASR is Unsupported, with the reason: nothing is installed, so a download is
+        // what is missing, whichever engine the platform hears with
+        let why = |r: Result<Transcribed, HostError>| match r {
+            Err(HostError::Unsupported(m)) => m,
+            other => panic!("{:?}", other.map(|t| t.revision)),
+        };
+        assert_eq!(why(an.transcribe(&a, None, &never)), MODEL_MISSING);
+        // … and said again each time: a failed load is not remembered
+        assert_eq!(why(an.transcribe(&a, None, &never)), MODEL_MISSING);
+        let named = |e: Engine| CliAnalysis::with_models(d.join("no-models")).with_engine(e);
+        assert_eq!(
+            why(named(Engine::Coreml).transcribe(&a, None, &never)),
+            if coreml::supported_here() {
+                MODEL_MISSING
+            } else {
+                COREML_ELSEWHERE
+            }
+        );
+        // the ONNX engine by name, on a Mac, is not what a download brings
+        assert_eq!(
+            why(named(Engine::Onnx).transcribe(&a, None, &never)),
+            if coreml::supported_here() {
+                ONNX_MISSING
+            } else {
+                MODEL_MISSING
+            }
+        );
+        // the arbiter says what it needs (words 20 ms apart abut, so it is asked)
+        let (w1, w2) = (
+            ("this", Flicks(SEC / 2), Flicks(SEC)),
+            ("took", Flicks(SEC + SEC / 50), Flicks(SEC * 3 / 2)),
+        );
+        match an.edge(&a, EdgeRule::Arbiter, w1, Some(w2)) {
+            Err(HostError::Unsupported(m)) => assert_eq!(m, ARBITER_MISSING),
+            other => panic!("{other:?}"),
+        }
+        an.edge(&a, EdgeRule::EnergyMin, w1, Some(w2)).unwrap();
         let l = an.loudness(&a, Flicks(0), Flicks(3 * SEC)).unwrap();
         assert!(
             l.integrated_lufs < -5.0 && l.integrated_lufs > -60.0,
@@ -1598,8 +1751,187 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
     }
 
-    /// With the pinned models in the OS cache (read only): ASR, VAD, edges, sweeps,
-    /// listen and verify{joins}. Skipped where the models are not installed.
+    /// The model set in place without the helper that runs it: the helper is what is
+    /// named, with the script that builds it. The files are holes of the pinned sizes
+    /// (nothing is hashed on the way to this message, and nothing loads).
+    #[test]
+    fn a_mac_with_the_models_and_no_helper_names_the_helper() {
+        if included_elsewhere() || !coreml::supported_here() {
+            return;
+        }
+        let d = dir("nohelper");
+        let cache = ModelCache::new(d.clone()).unwrap();
+        let model = cache.dir(&PARAKEET_TDT_V3_COREML);
+        for f in PARAKEET_TDT_V3_COREML.files {
+            let p = model.join(f.name);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::File::create(&p).unwrap().set_len(f.size).unwrap();
+        }
+        let an = CliAnalysis::with_models(d.clone()).with_helper(d.join("gmclip-asr-coreml"));
+        match an.asr() {
+            Err(HostError::Unsupported(m)) => {
+                assert_eq!(m, HELPER_MISSING);
+                assert!(m.contains("tools/build_asr_helper.sh"));
+            }
+            other => panic!("{:?}", other.map(|a| a.revision())),
+        }
+        // one file short, it is the model that is missing again
+        std::fs::remove_file(model.join("config.json")).unwrap();
+        match an.asr() {
+            Err(HostError::Unsupported(m)) => assert_eq!(m, MODEL_MISSING),
+            other => panic!("{:?}", other.map(|a| a.revision())),
+        }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// The CoreML helper for the real-model test: `GMCLIP_ASR_COREML_HELPER`, else what
+    /// `tools/build_asr_helper.sh` installed for the app.
+    fn coreml_helper() -> Option<PathBuf> {
+        let p = std::env::var_os(coreml::HELPER_ENV).map_or_else(
+            || {
+                std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("../../app/src-tauri/target/debug")
+                    .join(coreml::HELPER_NAME)
+            },
+            PathBuf::from,
+        );
+        std::fs::canonicalize(p).ok()
+    }
+
+    /// The Mac's default engine end to end: the real helper and the pinned CoreML set in
+    /// the OS cache (read only) behind transcribe, listen, sweeps and verify{joins}.
+    /// Skipped where the helper or the models are not installed.
+    #[test]
+    fn the_coreml_engine_hears_through_its_helper() {
+        if included_elsewhere() || !coreml::supported_here() {
+            return;
+        }
+        let Some(helper) = coreml_helper() else {
+            eprintln!("skipped: no CoreML helper (tools/build_asr_helper.sh)");
+            return;
+        };
+        let d = dir("coreml");
+        let Some(src) = speech(&d) else {
+            eprintln!("skipped: no say/ffmpeg");
+            return;
+        };
+        let an = CliAnalysis::new()
+            .with_engine(Engine::Coreml)
+            .with_helper(helper);
+        let asr = match an.asr() {
+            Ok(a) => a,
+            Err(e) => {
+                eprintln!(
+                    "skipped: no CoreML models in the OS cache ({e:?}; tools/fetch_models.sh)"
+                );
+                let _ = std::fs::remove_dir_all(&d);
+                return;
+            }
+        };
+        assert_eq!(asr.revision(), coreml::revision());
+        let a = AudioSource {
+            path: src.clone(),
+            track: None,
+            fingerprint: "fp".into(),
+        };
+        let never = AtomicBool::new(false);
+        let t = an.transcribe(&a, None, &never).unwrap();
+        assert_eq!(t.revision, coreml::revision());
+        let text: Vec<String> = t.words.iter().map(|w| norm(&w.text)).collect();
+        for want in ["took", "seconds", "done", "happy"] {
+            assert!(text.iter().any(|w| w == want), "{want} in {text:?}");
+        }
+        assert!(t.words.windows(2).all(|p| p[0].start <= p[1].start));
+        assert!(t.words.iter().all(|w| w.confidence.is_some()));
+        // a span is heard on the source clock, under the span's revision
+        let k = text.iter().position(|w| w == "then").unwrap();
+        let from = Flicks(t.words[k].start.0 - SEC / 4);
+        let part = an
+            .transcribe(&a, Some((from, Flicks(from.0 + 4 * SEC))), &never)
+            .unwrap();
+        assert_eq!(part.revision, format!("{}/span", coreml::revision()));
+        assert!(part.words.iter().all(|w| w.start >= from), "{part:?}");
+        assert!(part.words.iter().any(|w| norm(&w.text) == "done"));
+        // a cancelled job stops before the helper is asked
+        let stop = AtomicBool::new(true);
+        assert!(an.transcribe(&a, None, &stop).is_err());
+        // the analysis stands with or without ONNX Runtime (the VAD runs on it)
+        let blobs = an.analyze(&a, &never).unwrap();
+        assert!(blobs.iter().any(|b| b.kind == "silences_40ms"));
+        // edges: the energy rule needs no model; the arbiter runs on ONNX, or says so
+        let k = text.iter().position(|w| w == "this").unwrap();
+        let (w1, w2) = (&t.words[k], &t.words[k + 1]);
+        let pair = |rule| {
+            an.edge(
+                &a,
+                rule,
+                (&w1.text, w1.start, w1.end),
+                Some((&w2.text, w2.start, w2.end)),
+            )
+        };
+        let e = pair(EdgeRule::EnergyMin).unwrap();
+        assert!(
+            e.value.0 >= w1.end.0 - SEC / 5 && e.value.0 <= w2.start.0 + SEC / 5,
+            "{e:?}"
+        );
+        match pair(EdgeRule::Arbiter) {
+            Ok(_) => {}
+            Err(HostError::Unsupported(m)) => assert_eq!(m, ARBITER_MISSING),
+            Err(HostError::Failed(m)) => assert_eq!(m, "unresolvable edge"),
+        }
+        let dur = Flicks(t.words.last().unwrap().end.0 + SEC / 2);
+        let p = an
+            .pauses(
+                &a,
+                &[(Flicks(0), dur)],
+                Flicks(SEC * 4 / 10),
+                Flicks(SEC * 15 / 100),
+                &t.words,
+            )
+            .unwrap();
+        assert!(!p.cuts.is_empty(), "{p:?}");
+        let h = an.listen(&a, Flicks(0), Flicks(3 * SEC)).unwrap();
+        assert!(!h.transcribed.words.is_empty());
+        assert_eq!(h.transcribed.revision, coreml::revision());
+        // verify{joins}: a two-part plan whose "render" is the source itself passes. The
+        // second part starts at "Then": each side of the join is seconds long. (A side
+        // under about 1.5 s that stops mid-word is heard unreliably by this engine: it
+        // adds words at the cut. The ONNX test joins 0.4 s in; this one does not.)
+        let k = text.iter().position(|w| w == "then").unwrap();
+        let split = (t.words[k].start.0 * 48_000 / SEC) as u64;
+        let frames_a = split * 30 / 48_000;
+        let first_b = frames_a * 48_000 / 30;
+        let total = (dur.0 * 30 / SEC) as u64;
+        let plan = json!({
+            "schema": "gmclip.renderplan/0",
+            "output": {"canvas": {"w": 1080, "h": 1920}, "fps": {"num": 30, "den": 1},
+                "video": {"codec": "h264", "profile": "high", "level": "4.0", "bframes": 2, "gop_frames": 30, "closed_gop": true,
+                          "rate": {"mode": "vbr", "target_bps": 8000000, "max_bps": 12000000}, "timescale": 15360},
+                "audio": {"codec": "aac_lc", "rate": 48000, "channels": 2}, "frames": total},
+            "background": {"kind": "colour", "rgb": "#000000"},
+            "sources": [{"id": "s", "path": src.to_str().unwrap()}],
+            "parts": [
+                {"id": "p1", "out": [0, frames_a], "picture": {"source": "s", "first_frame": 0}, "audio": {"source": "s", "first_sample": 0, "rate": 48000}, "layers": []},
+                {"id": "p2", "out": [frames_a, total], "picture": {"source": "s", "first_frame": frames_a}, "audio": {"source": "s", "first_sample": first_b, "rate": 48000}, "layers": []}],
+            "audio": {"loudness": {"mode": "as_recorded"}},
+        });
+        let plan = gmclip_core::gmclip_plan::parse(&serde_json::to_vec(&plan).unwrap()).unwrap();
+        let r = verify_joins(&an, &plan, &src).unwrap();
+        assert_eq!(r["passed"], true, "{r}");
+        assert_eq!(r["asr_revision"], coreml::revision());
+        // … and one that skips 1.2 s of speech at the join fails
+        let mut v: Value = serde_json::from_slice(&serde_json::to_vec(&plan).unwrap()).unwrap();
+        v["parts"][1]["audio"]["first_sample"] = json!(first_b + 57_600);
+        let skipped = gmclip_core::gmclip_plan::parse(&serde_json::to_vec(&v).unwrap()).unwrap();
+        let r = verify_joins(&an, &skipped, &src).unwrap();
+        assert_eq!(r["passed"], false, "{r}");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// With the pinned ONNX models and ONNX Runtime in the OS cache (read only): ASR,
+    /// VAD, edges, sweeps, listen and verify{joins} on the ONNX engine, which the arbiter
+    /// and the VAD run on whatever the platform hears with. Skipped where they are not
+    /// installed.
     #[test]
     fn asr_edges_sweeps_and_joins_with_the_real_models() {
         if included_elsewhere() {
@@ -1610,9 +1942,9 @@ mod tests {
             eprintln!("skipped: no say/ffmpeg");
             return;
         };
-        let an = CliAnalysis::new();
+        let an = CliAnalysis::new().with_engine(Engine::Onnx);
         if an.asr().is_err() {
-            eprintln!("skipped: no models in the OS cache (tools/fetch_models.sh)");
+            eprintln!("skipped: no ONNX models in the OS cache (tools/fetch_models.sh)");
             let _ = std::fs::remove_dir_all(&d);
             return;
         }
