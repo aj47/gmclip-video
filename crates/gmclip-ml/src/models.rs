@@ -1,7 +1,9 @@
 //! The model register and cache (SPEC §9 R-ML-3, §15.3; SR R-LOAD-1/2).
 //!
 //! Every file gmclip loads at runtime (model weights and the ONNX Runtime dylib) has a
-//! row here with its SHA-256 and size. A file loads only from an **absolute** path under
+//! row here with its SHA-256 and size. A pin's name is a path relative to its model
+//! directory: one file name, or a nested path for a model that is a directory tree (the
+//! compiled CoreML models, decision 0060). A file loads only from an **absolute** path under
 //! the cache root (or, in a release, the signed bundle) and only after its hash equals
 //! the pin; a symlink is refused rather than followed. Nothing in this module talks to
 //! the network: the CDN downloader lands with the CDN (B13). Until then the lab cache
@@ -22,6 +24,8 @@ use crate::sha256;
 /// One pinned file.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct PinnedFile {
+    /// The file's path under the model directory, `/`-separated: a file name or a nested
+    /// relative path (never absolute, never with `..`; [`pin_path`] checks it).
     pub name: &'static str,
     pub sha256: &'static str,
     pub size: u64,
@@ -166,17 +170,186 @@ pub const ORT_1_30_0_WINDOWS_X64: ModelEntry = ModelEntry {
     }],
 };
 
+macro_rules! hfc {
+    ($f:literal) => {
+        concat!(
+            "https://huggingface.co/FluidInference/parakeet-tdt-0.6b-v3-coreml/resolve/aed02740059203c4a87495924f685de3722ae9ce/",
+            $f
+        )
+    };
+}
+
+/// Parakeet TDT 0.6B v3 compiled for CoreML (decision 0060): the macOS arm64 default
+/// speech engine, run by the FluidAudio helper process ([`crate::coreml`]). Four compiled
+/// models (`.mlmodelc` directories: preprocessor, int8 encoder, decoder, joint) and the
+/// vocabularies, 483256769 bytes in 23 files.
+///
+/// The directory's last component is the folder name FluidAudio looks for beside the
+/// `--model-dir` it is given ([`crate::coreml::FLUIDAUDIO_FOLDER`]); it sits alone under
+/// `models/coreml`, the one directory the helper is denied writes to.
+pub const PARAKEET_TDT_V3_COREML: ModelEntry = ModelEntry {
+    id: "parakeet-tdt-0.6b-v3-coreml",
+    dir: "models/coreml/parakeet-tdt-0.6b-v3",
+    weights_licence: "CC-BY-4.0",
+    code_licence: "Apache-2.0 (FluidAudio @ 88d6d8166880dee1ac7c32c80f8e10cd782f8ca8, helper process)",
+    source: "nvidia/parakeet-tdt-0.6b-v3, CoreML by FluidInference/parakeet-tdt-0.6b-v3-coreml @ aed02740059203c4a87495924f685de3722ae9ce",
+    files: &[
+        PinnedFile {
+            name: "Decoder.mlmodelc/analytics/coremldata.bin",
+            sha256: "4238c4e81ecd0dc94bd7dfbb60f7e2cc824107c1ffe0387b8607b72833dba350",
+            size: 243,
+            upstream: hfc!("Decoder.mlmodelc/analytics/coremldata.bin"),
+        },
+        PinnedFile {
+            name: "Decoder.mlmodelc/coremldata.bin",
+            sha256: "18647af085d87bd8f3121c8a9b4d4564c1ede038dab63d295b4e745cf2d7fb99",
+            size: 554,
+            upstream: hfc!("Decoder.mlmodelc/coremldata.bin"),
+        },
+        PinnedFile {
+            name: "Decoder.mlmodelc/metadata.json",
+            sha256: "a39e93cd8371b8ded92635c7804fcd0590f0d1dd9415c6d19a0484be073077d9",
+            size: 3_427,
+            upstream: hfc!("Decoder.mlmodelc/metadata.json"),
+        },
+        PinnedFile {
+            name: "Decoder.mlmodelc/model.mil",
+            sha256: "ef2a0a281695398a62fde86ac269c68f73d5b578d7ed3b31f2ba91a2d1ea1f35",
+            size: 13_110,
+            upstream: hfc!("Decoder.mlmodelc/model.mil"),
+        },
+        PinnedFile {
+            name: "Decoder.mlmodelc/weights/weight.bin",
+            sha256: "48adf0f0d47c406c8253d4f7fef967436a39da14f5a65e66d5a4b407be355d41",
+            size: 23_604_992,
+            upstream: hfc!("Decoder.mlmodelc/weights/weight.bin"),
+        },
+        PinnedFile {
+            name: "Encoder.mlmodelc/analytics/coremldata.bin",
+            sha256: "42e638870d73f26b332918a3496ce36793fbb413a81cbd3d16ba01328637a105",
+            size: 243,
+            upstream: hfc!("Encoder.mlmodelc/analytics/coremldata.bin"),
+        },
+        PinnedFile {
+            name: "Encoder.mlmodelc/coremldata.bin",
+            sha256: "d48034a167a82e88fc3df64f60af963ab3983538271175b8319e7d5720a0fb86",
+            size: 485,
+            upstream: hfc!("Encoder.mlmodelc/coremldata.bin"),
+        },
+        PinnedFile {
+            name: "Encoder.mlmodelc/metadata.json",
+            sha256: "da24da9cca943fb29d7fa8e376d57fca7cb3aa08ca51b956b0b0e56813f087e9",
+            size: 2_921,
+            upstream: hfc!("Encoder.mlmodelc/metadata.json"),
+        },
+        PinnedFile {
+            name: "Encoder.mlmodelc/model.mil",
+            sha256: "ed7b19156ca29fa7dfd6891deb9fda4b0e8893f68597c985d135736546a43808",
+            size: 959_769,
+            upstream: hfc!("Encoder.mlmodelc/model.mil"),
+        },
+        PinnedFile {
+            name: "Encoder.mlmodelc/weights/weight.bin",
+            sha256: "e2020f323703477a5b21d7c2d282c403e371afb5962e79877e3033e73ba6f421",
+            size: 445_187_200,
+            upstream: hfc!("Encoder.mlmodelc/weights/weight.bin"),
+        },
+        PinnedFile {
+            name: "JointDecisionv3.mlmodelc/analytics/coremldata.bin",
+            sha256: "26def4bf73dd56d29dee21c8ef97cb8969e62f6120ed1adc91e46828e2737b6c",
+            size: 243,
+            upstream: hfc!("JointDecisionv3.mlmodelc/analytics/coremldata.bin"),
+        },
+        PinnedFile {
+            name: "JointDecisionv3.mlmodelc/coremldata.bin",
+            sha256: "f5fc08b741400f0088492c9e839418b1e18522f19cba28d361dd030c5f398342",
+            size: 521,
+            upstream: hfc!("JointDecisionv3.mlmodelc/coremldata.bin"),
+        },
+        PinnedFile {
+            name: "JointDecisionv3.mlmodelc/metadata.json",
+            sha256: "d9307211b9a37e0f0ac260c7660b1571a3de25841035cfdf9b58fd40425f890f",
+            size: 3_453,
+            upstream: hfc!("JointDecisionv3.mlmodelc/metadata.json"),
+        },
+        PinnedFile {
+            name: "JointDecisionv3.mlmodelc/model.mil",
+            sha256: "be60732943389a047175111a83f8839f3eb39d4803adafa828a0871b2f39818d",
+            size: 11_775,
+            upstream: hfc!("JointDecisionv3.mlmodelc/model.mil"),
+        },
+        PinnedFile {
+            name: "JointDecisionv3.mlmodelc/weights/weight.bin",
+            sha256: "4e0e63d840032f7f07ddb1d64446051166281e5491bf22da8a945c41f6eedb3e",
+            size: 12_642_764,
+            upstream: hfc!("JointDecisionv3.mlmodelc/weights/weight.bin"),
+        },
+        PinnedFile {
+            name: "Preprocessor.mlmodelc/analytics/coremldata.bin",
+            sha256: "c9beeb989c8d66f8be11df59bc6df277ec76cee404f6865b46243835ef562f6d",
+            size: 243,
+            upstream: hfc!("Preprocessor.mlmodelc/analytics/coremldata.bin"),
+        },
+        PinnedFile {
+            name: "Preprocessor.mlmodelc/coremldata.bin",
+            sha256: "dbde3f2300842c1fd51ef3ff948a0bcffe65ffd2dca10707f2509f32c1d65b1d",
+            size: 486,
+            upstream: hfc!("Preprocessor.mlmodelc/coremldata.bin"),
+        },
+        PinnedFile {
+            name: "Preprocessor.mlmodelc/metadata.json",
+            sha256: "2a98699e22d279dd37fa1d238aeb1c6db1df0d6fad687775324157689d8f3acf",
+            size: 2_841,
+            upstream: hfc!("Preprocessor.mlmodelc/metadata.json"),
+        },
+        PinnedFile {
+            name: "Preprocessor.mlmodelc/model.mil",
+            sha256: "4b8518a956450fec57f06c2a21bdffc26973f7f1fa6842fb38fe917f896b6b93",
+            size: 28_181,
+            upstream: hfc!("Preprocessor.mlmodelc/model.mil"),
+        },
+        PinnedFile {
+            name: "Preprocessor.mlmodelc/weights/weight.bin",
+            sha256: "129b76e3aeafa8afa3ea76d995b964b145fe83700d579f6ff42c4c38fa0968ea",
+            size: 491_072,
+            upstream: hfc!("Preprocessor.mlmodelc/weights/weight.bin"),
+        },
+        PinnedFile {
+            name: "config.json",
+            sha256: "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a",
+            size: 2,
+            upstream: hfc!("config.json"),
+        },
+        PinnedFile {
+            name: "parakeet_v3_vocab.json",
+            sha256: "7ec60e05f1b24480736ec0eed40900f4626bce1fa9a60fd700ec7e2a59198735",
+            size: 151_122,
+            upstream: hfc!("parakeet_v3_vocab.json"),
+        },
+        PinnedFile {
+            name: "parakeet_vocab.json",
+            sha256: "7ec60e05f1b24480736ec0eed40900f4626bce1fa9a60fd700ec7e2a59198735",
+            size: 151_122,
+            upstream: hfc!("parakeet_vocab.json"),
+        },
+    ],
+};
+
 /// Every ONNX Runtime build in the register; a machine needs only its own
 /// ([`crate::runtime::platform_entry`]).
 pub const ORT_BUILDS: &[&ModelEntry] = &[&ORT_1_30_0_MACOS_ARM64, &ORT_1_30_0_WINDOWS_X64];
 
-/// Does this machine need `e`? Every model does; of the runtimes, only this platform's.
+/// Does this machine need `e`? Of the runtimes, only this platform's; the CoreML model
+/// set only where CoreML is the speech engine ([`crate::coreml::supported_here`]); every
+/// other model everywhere.
 pub fn needed_here(e: &ModelEntry) -> bool {
     if ORT_BUILDS
         .iter()
         .any(|o| std::ptr::eq(*o, e) || o.id == e.id)
     {
         crate::runtime::platform_entry().is_some_and(|p| p.id == e.id)
+    } else if e.id == PARAKEET_TDT_V3_COREML.id {
+        crate::coreml::supported_here()
     } else {
         true
     }
@@ -214,6 +387,7 @@ pub const REGISTER: &[&ModelEntry] = &[
     &ORT_1_30_0_MACOS_ARM64,
     &ORT_1_30_0_WINDOWS_X64,
     &MINILM_L6_V2,
+    &PARAKEET_TDT_V3_COREML,
 ];
 
 /// The cache root: `<OS cache dir>/gmclip` (`~/Library/Caches/gmclip` on macOS).
@@ -302,9 +476,12 @@ impl ModelCache {
     /// Checks every file of `e`: a regular file (not a symlink), the pinned size, the
     /// pinned SHA-256.
     ///
-    /// The directory may hold nothing else but licence texts ([`DOC_FILES`]): a loader
-    /// that picks files by name (parakeet-rs prefers `encoder-model.onnx` over the pinned
-    /// `.int8.` file, and falls back to any `encoder*.onnx`) must find only pinned files.
+    /// The directory may hold nothing else but licence texts ([`DOC_FILES`], at its top):
+    /// a loader that picks files by name (parakeet-rs prefers `encoder-model.onnx` over
+    /// the pinned `.int8.` file, and falls back to any `encoder*.onnx`) must find only
+    /// pinned files. A model with nested pins is walked whole: a subdirectory must lie on
+    /// the way to a pin and be a real directory (a symlinked one is refused, never
+    /// followed), and every file in it must be a pin.
     pub fn verify(&self, e: &'static ModelEntry) -> Result<VerifiedModel, MlError> {
         self.verify_until(e, &|| false)
     }
@@ -323,24 +500,46 @@ impl ModelCache {
         {
             return Err(MlError::ModelMissing(e.id.to_owned()));
         }
-        for entry in
-            fs::read_dir(&dir).map_err(|_| MlError::Load("cannot read the model directory"))?
-        {
-            let entry = entry.map_err(|_| MlError::Load("cannot read the model directory"))?;
-            let name = entry.file_name();
-            let name = name.to_str().unwrap_or("");
-            if !e.files.iter().any(|f| f.name == name) && !DOC_FILES.contains(&name) {
-                return Err(MlError::Refused("unpinned file in the model directory"));
-            }
-        }
+        only_pins(&dir, "", e)?;
         for f in e.files {
-            check_file(&dir.join(f.name), f, stop)?;
+            check_file(&dir.join(pin_path(f.name)?), f, stop)?;
         }
         Ok(VerifiedModel { entry: e, dir })
     }
 
+    /// The pins of `e` a download has to fetch: none when the model verifies; else every
+    /// pin that is not, in place, a regular file of the pinned size and hash (reached
+    /// through real directories only).
+    pub fn missing_files(&self, e: &'static ModelEntry) -> Vec<&'static PinnedFile> {
+        if self.verify(e).is_ok() {
+            return Vec::new();
+        }
+        let dir = self.dir(e);
+        e.files
+            .iter()
+            .filter(|f| {
+                let whole = pin_path(f.name).ok().and_then(|rel| real_file(&dir, &rel));
+                !whole.is_some_and(|p| check_file(&p, f, &|| false).is_ok())
+            })
+            .collect()
+    }
+
+    /// Are all of `e`'s files there with their pinned sizes? A cheap look for choosing a
+    /// message, **not** a verification: nothing is hashed and nothing may load on it.
+    pub fn looks_installed(&self, e: &ModelEntry) -> bool {
+        let dir = self.dir(e);
+        e.files.iter().all(|f| {
+            pin_path(f.name)
+                .ok()
+                .and_then(|rel| real_file(&dir, &rel))
+                .is_some_and(|p| regular_file_len(&p) == Some(f.size))
+        })
+    }
+
     /// "Use a local copy" (R-LOAD-2): copies `src` in as `name` only if its hash is the
-    /// pin. Written to a temp file, re-hashed, then renamed into place.
+    /// pin. Written to a temp file, re-hashed, then renamed into place. A nested `name`
+    /// gets its directories made (owner-only); a link or file standing where one of them
+    /// belongs is removed first, never followed.
     pub fn install_local_copy(
         &self,
         e: &'static ModelEntry,
@@ -352,6 +551,7 @@ impl ModelCache {
             .iter()
             .find(|f| f.name == name)
             .ok_or(MlError::Load("not a file of this model"))?;
+        let rel = pin_path(pin.name)?;
         if regular_file_len(src) != Some(pin.size) {
             return Err(MlError::Refused(NOT_OUR_MODEL));
         }
@@ -361,10 +561,24 @@ impl ModelCache {
         }
         let dir = self.dir(e);
         create_private_dir(&dir)?;
-        let dst = dir.join(pin.name);
+        let mut at = dir.clone();
+        for c in rel.parent().into_iter().flat_map(Path::components) {
+            at.push(c);
+            match fs::symlink_metadata(&at) {
+                Ok(m) if m.file_type().is_dir() => continue,
+                // a link (or a file) where a directory of the model belongs: the link
+                // itself goes, whatever it points at is left alone
+                Ok(_) => fs::remove_file(&at).map_err(|_| MlError::Load("cannot install"))?,
+                Err(_) => {}
+            }
+            create_private_dir(&at)?;
+        }
+        let dst = dir.join(&rel);
         // a staging name outside the model directory (which must hold only pins), created
         // fresh: never through a link someone left at that path
-        let tmp = self.root.join(format!(".{}.{}.partial", e.id, pin.name));
+        let tmp = self
+            .root
+            .join(format!(".{}.{}.partial", e.id, pin.name.replace('/', "_")));
         let _ = fs::remove_file(&tmp);
         {
             let mut out = fs::OpenOptions::new()
@@ -380,7 +594,10 @@ impl ModelCache {
             let _ = fs::remove_file(&tmp);
             return Err(err);
         }
-        fs::rename(&tmp, &dst).map_err(|_| MlError::Load("cannot install"))?;
+        if fs::rename(&tmp, &dst).is_err() {
+            let _ = fs::remove_file(&tmp);
+            return Err(MlError::Load("cannot install"));
+        }
         Ok(dst)
     }
 
@@ -389,7 +606,8 @@ impl ModelCache {
     /// link, or any type but file/directory are refused; only files named in the
     /// register row are extracted (plus `LICENSE`, `NOTICE`, `MODEL_CARD.md`); the
     /// extracted total may not exceed 1.5 × `declared_size`. Everything lands in a
-    /// staging directory and is hash-checked before it is moved into place.
+    /// staging directory and is hash-checked before it is moved into place. Archives are
+    /// flat: a model with nested pins (the CoreML set) is not installed from one.
     pub fn install_archive(
         &self,
         e: &'static ModelEntry,
@@ -420,6 +638,80 @@ impl ModelCache {
         result?;
         self.verify(e)
     }
+}
+
+/// `dir/rel` when `dir` and every directory on the way down are real directories (no
+/// link is followed); the file itself is for the caller to check.
+fn real_file(dir: &Path, rel: &Path) -> Option<PathBuf> {
+    let is_dir = |p: &Path| fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_dir());
+    let mut at = dir.to_path_buf();
+    if !is_dir(&at) {
+        return None;
+    }
+    for c in rel.parent().into_iter().flat_map(Path::components) {
+        at.push(c);
+        if !is_dir(&at) {
+            return None;
+        }
+    }
+    Some(dir.join(rel))
+}
+
+/// A pin's name as a path under its model directory. The name must already be the safe
+/// relative path it stands for: `/`-separated normal components only (no root, no drive,
+/// no `..`, no `.`, no empty component, no backslash).
+pub fn pin_path(name: &str) -> Result<PathBuf, MlError> {
+    let rel = safe_relative(name).map_err(|_| MlError::Refused("pin path"))?;
+    let same = rel
+        .components()
+        .map(|c| c.as_os_str().to_str())
+        .eq(name.split('/').map(Some));
+    if !same {
+        return Err(MlError::Refused("pin path"));
+    }
+    Ok(rel)
+}
+
+/// Refuses anything under `dir` that is not a pin of `e` (or, at the top, a licence
+/// text): `rel` is `dir`'s `/`-separated path under the model directory (`""` = the top).
+/// A directory is entered only if a pin lies beneath it and it is a real directory.
+fn only_pins(dir: &Path, rel: &str, e: &ModelEntry) -> Result<(), MlError> {
+    let unreadable = |_| MlError::Load("cannot read the model directory");
+    for entry in fs::read_dir(dir).map_err(unreadable)? {
+        let entry = entry.map_err(unreadable)?;
+        let name = entry.file_name();
+        let name = name.to_str().unwrap_or("");
+        let path = if rel.is_empty() {
+            name.to_owned()
+        } else {
+            format!("{rel}/{name}")
+        };
+        if e.files.iter().any(|f| f.name == path) || (rel.is_empty() && DOC_FILES.contains(&name)) {
+            // a pin's own type, size and hash are checked by `check_file`
+            continue;
+        }
+        let on_the_way = !name.is_empty()
+            && e.files.iter().any(|f| {
+                f.name
+                    .strip_prefix(path.as_str())
+                    .is_some_and(|rest| rest.starts_with('/'))
+            });
+        if !on_the_way {
+            return Err(MlError::Refused("unpinned file in the model directory"));
+        }
+        // `DirEntry::file_type` does not follow links
+        let kind = entry.file_type().map_err(unreadable)?;
+        if kind.is_symlink() {
+            return Err(MlError::Refused(
+                "symlinked directory in the model directory",
+            ));
+        }
+        if !kind.is_dir() {
+            return Err(MlError::Refused("unpinned file in the model directory"));
+        }
+        only_pins(&entry.path(), &path, e)?;
+    }
+    Ok(())
 }
 
 fn check_file(p: &Path, pin: &PinnedFile, stop: &dyn Fn() -> bool) -> Result<(), MlError> {
@@ -802,12 +1094,293 @@ mod tests {
                         .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
                 );
                 assert!(f.size > 0);
-                safe_relative(f.name).unwrap();
+                pin_path(f.name).unwrap();
+                assert!(f.upstream.starts_with("https://"), "{}", f.name);
+            }
+            // no pin is a directory another pin lies under, and none repeats
+            for (i, a) in e.files.iter().enumerate() {
+                for b in &e.files[i + 1..] {
+                    assert_ne!(a.name, b.name);
+                    assert!(!b.name.starts_with(&format!("{}/", a.name)));
+                    assert!(!a.name.starts_with(&format!("{}/", b.name)));
+                }
             }
         }
     }
 
-    /// Every model is needed everywhere; of the runtimes, exactly this platform's pin.
+    /// The CoreML set is the 23 files FluidAudio loads, in the folder it looks for, each
+    /// from the pinned Hugging Face revision under its own path.
+    #[test]
+    fn the_coreml_set_is_laid_out_for_the_helper() {
+        let e = &PARAKEET_TDT_V3_COREML;
+        assert_eq!(e.files.len(), 23);
+        assert_eq!(e.files.iter().map(|f| f.size).sum::<u64>(), 483_256_769);
+        assert_eq!(
+            Path::new(e.dir).file_name().and_then(|n| n.to_str()),
+            Some(crate::coreml::FLUIDAUDIO_FOLDER)
+        );
+        for model in ["Preprocessor", "Encoder", "Decoder", "JointDecisionv3"] {
+            for part in [
+                "analytics/coremldata.bin",
+                "coremldata.bin",
+                "metadata.json",
+                "model.mil",
+                "weights/weight.bin",
+            ] {
+                let name = format!("{model}.mlmodelc/{part}");
+                assert!(e.files.iter().any(|f| f.name == name), "{name}");
+            }
+        }
+        for f in e.files {
+            assert!(
+                f.upstream.ends_with(&format!(
+                    "/aed02740059203c4a87495924f685de3722ae9ce/{}",
+                    f.name
+                )),
+                "{}",
+                f.name
+            );
+        }
+        assert!(REGISTER.iter().any(|r| r.id == e.id));
+        // the rows older code indexes stay where they were
+        assert_eq!(REGISTER[0].id, PARAKEET_TDT_V3_INT8.id);
+        assert_eq!(ORT_BUILDS[1].id, ORT_1_30_0_WINDOWS_X64.id);
+    }
+
+    #[test]
+    fn pin_paths_are_plain_relative_paths() {
+        assert_eq!(pin_path("w.bin").unwrap(), PathBuf::from("w.bin"));
+        assert_eq!(
+            pin_path("a.mlmodelc/weights/weight.bin").unwrap(),
+            Path::new("a.mlmodelc").join("weights").join("weight.bin")
+        );
+        for bad in [
+            "",
+            "/w.bin",
+            "../w.bin",
+            "a/../w.bin",
+            "a/./w.bin",
+            "./w.bin",
+            "a//w.bin",
+            "a/",
+            "a\\w.bin",
+            "c:/w.bin",
+        ] {
+            assert!(pin_path(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    /// A model with nested pins, hashes computed.
+    fn tree() -> &'static ModelEntry {
+        static E: std::sync::OnceLock<ModelEntry> = std::sync::OnceLock::new();
+        static F: std::sync::OnceLock<[PinnedFile; 3]> = std::sync::OnceLock::new();
+        let files = F.get_or_init(|| {
+            let pin = |name: &'static str, body: &[u8]| PinnedFile {
+                name,
+                sha256: Box::leak(sha256::hex(body).into_boxed_str()),
+                size: body.len() as u64,
+                upstream: "",
+            };
+            [
+                pin("m.mlmodelc/weights/weight.bin", b"weights"),
+                pin("m.mlmodelc/model.mil", b"program"),
+                pin("vocab.json", b"{}"),
+            ]
+        });
+        E.get_or_init(|| ModelEntry {
+            id: "tree",
+            dir: "models/coreml/tree",
+            files,
+            ..TINY
+        })
+    }
+
+    fn install_tree(root: &Path, cache: &ModelCache) {
+        for (name, body) in [
+            ("m.mlmodelc/weights/weight.bin", &b"weights"[..]),
+            ("m.mlmodelc/model.mil", b"program"),
+            ("vocab.json", b"{}"),
+        ] {
+            let src = root.join("src.bin");
+            fs::write(&src, body).unwrap();
+            let dst = cache.install_local_copy(tree(), name, &src).unwrap();
+            assert_eq!(dst, cache.dir(tree()).join(name));
+        }
+    }
+
+    #[test]
+    fn nested_pins_install_and_verify() {
+        let root = scratch("nested");
+        let cache = ModelCache::new(&root).unwrap();
+        // nothing there yet
+        assert!(matches!(
+            cache.verify(tree()),
+            Err(MlError::ModelMissing(_))
+        ));
+        install_tree(&root, &cache);
+        let m = cache.verify(tree()).unwrap();
+        assert_eq!(
+            fs::read(m.file("m.mlmodelc/weights/weight.bin")).unwrap(),
+            b"weights"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(cache.dir(tree()).join("m.mlmodelc/weights"))
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o700);
+        }
+        // nothing is staged inside the model directory or left beside it
+        assert!(fs::read_dir(&root).unwrap().all(|e| {
+            !e.unwrap()
+                .file_name()
+                .to_string_lossy()
+                .ends_with(".partial")
+        }));
+        // a name that is not a pin, or that climbs out, installs nothing
+        let src = root.join("src.bin");
+        fs::write(&src, b"weights").unwrap();
+        for bad in ["../w.bin", "m.mlmodelc/../../w.bin", "/tmp/w.bin", "other"] {
+            assert!(cache.install_local_copy(tree(), bad, &src).is_err());
+        }
+        // a wrong copy is refused under a nested name too
+        fs::write(&src, b"weighTs").unwrap();
+        assert_eq!(
+            cache
+                .install_local_copy(tree(), "m.mlmodelc/weights/weight.bin", &src)
+                .unwrap_err(),
+            MlError::Refused(NOT_OUR_MODEL)
+        );
+        cache.verify(tree()).unwrap();
+
+        let dir = cache.dir(tree());
+        let unpinned = MlError::Refused("unpinned file in the model directory");
+        // an unpinned file at any depth
+        for extra in ["m.mlmodelc/extra.bin", "m.mlmodelc/weights/extra.bin"] {
+            fs::write(dir.join(extra), b"x").unwrap();
+            assert_eq!(cache.verify(tree()).unwrap_err(), unpinned, "{extra}");
+            fs::remove_file(dir.join(extra)).unwrap();
+        }
+        // licence texts belong at the top only
+        fs::write(dir.join("LICENSE"), b"CC-BY-4.0").unwrap();
+        cache.verify(tree()).unwrap();
+        fs::write(dir.join("m.mlmodelc/LICENSE"), b"x").unwrap();
+        assert_eq!(cache.verify(tree()).unwrap_err(), unpinned);
+        fs::remove_file(dir.join("m.mlmodelc/LICENSE")).unwrap();
+        // a directory no pin lies under, even an empty one
+        fs::create_dir(dir.join("other.mlmodelc")).unwrap();
+        assert_eq!(cache.verify(tree()).unwrap_err(), unpinned);
+        fs::remove_dir(dir.join("other.mlmodelc")).unwrap();
+        fs::create_dir(dir.join("m.mlmodelc/analytics")).unwrap();
+        assert_eq!(cache.verify(tree()).unwrap_err(), unpinned);
+        fs::remove_dir(dir.join("m.mlmodelc/analytics")).unwrap();
+        // a nested file swapped after install is caught
+        fs::write(dir.join("m.mlmodelc/model.mil"), b"PROGRAM").unwrap();
+        assert_eq!(
+            cache.verify(tree()).unwrap_err(),
+            MlError::Refused(NOT_OUR_MODEL)
+        );
+        // and a missing one is missing
+        fs::remove_file(dir.join("m.mlmodelc/model.mil")).unwrap();
+        assert_eq!(
+            cache.verify(tree()).unwrap_err(),
+            MlError::ModelMissing("m.mlmodelc/model.mil".into())
+        );
+        // which is what a download fetches: that file and no other
+        assert!(!cache.looks_installed(tree()));
+        let todo: Vec<&str> = cache.missing_files(tree()).iter().map(|f| f.name).collect();
+        assert_eq!(todo, ["m.mlmodelc/model.mil"]);
+        // a file of the right size and the wrong bytes looks installed and is still fetched
+        fs::write(dir.join("m.mlmodelc/model.mil"), b"PROGRAM").unwrap();
+        assert!(cache.looks_installed(tree()));
+        assert_eq!(cache.missing_files(tree()).len(), 1);
+        // a cancelled check stops
+        fs::write(dir.join("m.mlmodelc/model.mil"), b"program").unwrap();
+        assert!(cache.missing_files(tree()).is_empty());
+        assert_eq!(
+            cache.verify_until(tree(), &|| true).unwrap_err(),
+            MlError::Cancelled
+        );
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinks_inside_a_nested_model_are_not_followed() {
+        use std::os::unix::fs::symlink;
+        let root = scratch("nested-link");
+        let cache = ModelCache::new(&root).unwrap();
+        install_tree(&root, &cache);
+        let dir = cache.dir(tree());
+        // the real files, moved out and linked back as a directory
+        let outside = root.join("outside.mlmodelc");
+        fs::rename(dir.join("m.mlmodelc"), &outside).unwrap();
+        symlink(&outside, dir.join("m.mlmodelc")).unwrap();
+        assert_eq!(
+            cache.verify(tree()).unwrap_err(),
+            MlError::Refused("symlinked directory in the model directory")
+        );
+        // what is behind the link is not installed, however right its bytes are
+        assert!(!cache.looks_installed(tree()));
+        let todo: Vec<&str> = cache.missing_files(tree()).iter().map(|f| f.name).collect();
+        assert_eq!(
+            todo,
+            ["m.mlmodelc/weights/weight.bin", "m.mlmodelc/model.mil"]
+        );
+        // deeper too
+        fs::remove_file(dir.join("m.mlmodelc")).unwrap();
+        fs::create_dir(dir.join("m.mlmodelc")).unwrap();
+        fs::copy(outside.join("model.mil"), dir.join("m.mlmodelc/model.mil")).unwrap();
+        symlink(outside.join("weights"), dir.join("m.mlmodelc/weights")).unwrap();
+        assert_eq!(
+            cache.verify(tree()).unwrap_err(),
+            MlError::Refused("symlinked directory in the model directory")
+        );
+        // a linked file under a pinned name is missing, as in a flat model
+        fs::remove_file(dir.join("m.mlmodelc/weights")).unwrap();
+        fs::create_dir(dir.join("m.mlmodelc/weights")).unwrap();
+        symlink(
+            outside.join("weights/weight.bin"),
+            dir.join("m.mlmodelc/weights/weight.bin"),
+        )
+        .unwrap();
+        assert!(matches!(
+            cache.verify(tree()),
+            Err(MlError::ModelMissing(_))
+        ));
+        // installing replaces a link standing where a directory belongs, and leaves
+        // what it pointed at alone
+        fs::remove_dir_all(dir.join("m.mlmodelc")).unwrap();
+        symlink(&outside, dir.join("m.mlmodelc")).unwrap();
+        fs::remove_file(outside.join("model.mil")).unwrap();
+        install_tree(&root, &cache);
+        cache.verify(tree()).unwrap();
+        assert!(
+            fs::symlink_metadata(dir.join("m.mlmodelc"))
+                .unwrap()
+                .file_type()
+                .is_dir()
+        );
+        assert!(!outside.join("model.mil").exists());
+        assert_eq!(
+            fs::read(outside.join("weights/weight.bin")).unwrap(),
+            b"weights"
+        );
+        // the model directory itself as a link is "not installed"
+        let moved = root.join("moved");
+        fs::rename(&dir, &moved).unwrap();
+        symlink(&moved, &dir).unwrap();
+        assert!(matches!(
+            cache.verify(tree()),
+            Err(MlError::ModelMissing(_))
+        ));
+        let _ = fs::remove_dir_all(root);
+    }
+
+    /// Of the runtimes, exactly this platform's pin; the CoreML set only where CoreML
+    /// runs; every other model everywhere.
     #[test]
     fn a_machine_needs_only_its_own_runtime() {
         let here: Vec<&str> = ORT_BUILDS
@@ -821,7 +1394,12 @@ mod tests {
             .collect();
         assert_eq!(here, want);
         for e in REGISTER {
-            if !ORT_BUILDS.iter().any(|o| o.id == e.id) {
+            if e.id == PARAKEET_TDT_V3_COREML.id {
+                assert_eq!(
+                    needed_here(e),
+                    cfg!(all(target_os = "macos", target_arch = "aarch64"))
+                );
+            } else if !ORT_BUILDS.iter().any(|o| o.id == e.id) {
                 assert!(needed_here(e), "{}", e.id);
             }
         }
@@ -830,6 +1408,9 @@ mod tests {
     #[test]
     fn the_spec_register_lists_every_pin() {
         let md = include_str!("../../../spec/model-register.md");
+        // the helper that loads the CoreML rows is named with its commit
+        assert!(md.contains(crate::coreml::HELPER_NAME));
+        assert!(md.contains(crate::coreml::FLUIDAUDIO_COMMIT));
         for e in REGISTER {
             for f in e.files {
                 assert!(
@@ -838,6 +1419,11 @@ mod tests {
                     e.id,
                     f.name
                 );
+                // a nested pin is listed under its own path, with its own size
+                if f.name.contains('/') {
+                    let row = format!("| `{}` | `{}` | {} |", f.name, f.sha256, f.size);
+                    assert!(md.contains(&row), "spec/model-register.md lacks {row}");
+                }
             }
         }
     }

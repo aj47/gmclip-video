@@ -1,6 +1,8 @@
-//! Local ML (SPEC §9): the ASR trait, Parakeet TDT on ONNX Runtime via parakeet-rs (M1,
-//! K4's fallback taken up front), Silero VAD on the same ORT, the word-edge arbiter, the
-//! model register/cache, and the R-ML-2 edge harness.
+//! Local ML (SPEC §9): the ASR trait, Parakeet TDT on CoreML in a helper process (the
+//! macOS default, decision 0060) and on ONNX Runtime via parakeet-rs (M1, K4's fallback
+//! taken up front; Windows, and the Mac's fallback), which engine a machine uses
+//! ([`engine`]), Silero VAD on the same ORT, the word-edge arbiter, the model
+//! register/cache, and the R-ML-2 edge harness.
 //!
 //! - One ORT per process, loaded by absolute path after a hash check ([`runtime`]).
 //! - Models load only from the pinned cache ([`models`], R-ML-3, R-LOAD-1/2).
@@ -12,8 +14,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use gmclip_model::Flicks;
 
 pub mod arbiter;
+pub mod coreml;
 pub mod edgeset;
 pub mod embed;
+pub mod engine;
 pub mod holes;
 pub mod models;
 pub mod parakeet;
@@ -34,7 +38,8 @@ pub struct AsrWord {
     pub text: String,
     pub start: Flicks,
     pub end: Flicks,
-    /// Parakeet's greedy TDT decode reports no confidence.
+    /// The ONNX engine's greedy TDT decode reports none; the CoreML helper reports the
+    /// mean of the word's token confidences.
     pub confidence: Option<f32>,
 }
 
