@@ -375,11 +375,7 @@ fn local_copy(local: Option<&Path>, e: &ModelEntry, pin: &PinnedFile) -> Option<
 
 /// What a row's files looked like when the status last hashed them and found them whole:
 /// `(cache root, entry id, each pin's length and modification time)`.
-type Seen = (
-    PathBuf,
-    &'static str,
-    Vec<(u64, Option<std::time::SystemTime>)>,
-);
+type Seen = (PathBuf, &'static str, gmclip_ml::models::Stamp);
 
 /// Rows the status has verified, so that asking again does not hash 1.3 GB again (seconds
 /// each time). **Only the status reads this**: every loader verifies for itself.
@@ -388,17 +384,7 @@ static WHOLE: std::sync::Mutex<Vec<Seen>> = std::sync::Mutex::new(Vec::new());
 /// `ModelCache::missing_files`, remembered while the row's files keep their lengths and
 /// modification times.
 fn missing_files(c: &ModelCache, e: &'static ModelEntry) -> Vec<&'static PinnedFile> {
-    let dir = c.dir(e);
-    let sig: Option<Vec<_>> = e
-        .files
-        .iter()
-        .map(|f| {
-            let m = std::fs::symlink_metadata(dir.join(f.name)).ok()?;
-            m.file_type()
-                .is_file()
-                .then(|| (m.len(), m.modified().ok()))
-        })
-        .collect();
+    let sig = c.stamp(e);
     let known = |g: &Vec<Seen>| {
         sig.as_ref().is_some_and(|s| {
             g.iter()
@@ -1169,6 +1155,31 @@ mod tests {
         let t = std::time::Instant::now();
         assert_eq!(status(), v);
         println!("(again: {:.3} s)", t.elapsed().as_secs_f64());
+    }
+
+    /// The Mac's ONNX Runtime archive as the network answers it today (a real request,
+    /// so not in the default run): gone since 2026-11-18, which a download reports under
+    /// `extras_unavailable` and goes on. Should the archive come back, this test installs
+    /// it into its own scratch cache and says so.
+    #[test]
+    #[ignore = "asks github.com for the ONNX Runtime archive"]
+    fn the_macos_ort_archive_is_gone_and_said_to_be() {
+        let root = scratch("ort-probe");
+        let c = ModelCache::new(root.clone()).unwrap();
+        let e: &'static ModelEntry = gmclip_ml::models::ORT_BUILDS[0];
+        assert_eq!(e.id, ORT_1_30_0_MACOS_ARM64.id);
+        match fetch_file(&c, e, &e.files[0], None, &|_| {}) {
+            Ok(()) => {
+                c.verify(e).unwrap();
+                println!("the archive is back: ONNX Runtime installed and verified");
+            }
+            Err(f) => {
+                println!("gone: {} ({})", f.gone, unavailable_reason(&f));
+                assert!(f.gone, "{}", f.message);
+                assert!(c.missing_files(e).len() == 1);
+            }
+        }
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// An HTTP error is told from a broken transfer by curl's exit code or by the status

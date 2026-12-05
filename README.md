@@ -149,6 +149,10 @@ Speech-to-text uses Parakeet TDT and Silero VAD, which run locally. The app down
 them on first use; `tools/fetch_models.sh` (`tools\fetch_models.ps1` on Windows) fills the
 same cache for development.
 
+On a Mac with an Apple chip Parakeet runs on CoreML, in a helper process the app does not
+download. Build it once with `tools/build_asr_helper.sh` (Swift, a few minutes): it
+installs `gmclip-asr-coreml` beside the debug binaries, where gmclip looks for it.
+
 The command-line tool builds from the root workspace:
 
 ```bash
