@@ -24,7 +24,7 @@ Transcription was impossible on a Mac that did not already have ONNX Runtime. Th
 - curl 8.7.1 (macOS 26) exits 56, not 22, on GitHub's 404: the HTTP status is read as well.
 
 ## Not done
-- **The helper is built locally.** It is not built or signed in CI, has no hash pin (the build is not reproducible), and `--from` takes the caller's word for the commit.
+- **The helper is built locally.** It is not built or signed in CI, has no hash pin (the build is not reproducible), and `--from` takes the caller's word for the commit. Its build downloads one prebuilt binary gmclip does not build: FluidInference's `NemoTextProcessing.xcframework` (text-processing-rs v0.3.0, Apache-2.0 by its repository, checksum-pinned in FluidAudio's `Package.swift`), linked into the helper. It is in the register; it has had no review. `tools/build_asr_helper.sh` was run with `--from` (the build already on AJ's Mac); its compile path got as far as SwiftPM's download of that binary, which stalled, and was stopped.
 - **One helper process per call.** Each 90 s window of the outer chunker, each `listen` and each join check pays the process start and model load (0.5–2 s); the first after an install pays the Neural Engine compile.
 - **R-ML-2 is not measured for this engine**: word edges against the hand marks, and against the ONNX engine's. Hole filling (decision 0044) is the ONNX engine's and is not applied here. R-ML-1's per-node EP log does not exist: CoreML reports none.
 - **Short clips.** A clip under about 1.5 s that stops mid-word is heard unreliably (words added at the cut, or none): measured on 0.35–1.0 s cuts of one sentence. A join check whose part starts at its source's first half second can fail on it.

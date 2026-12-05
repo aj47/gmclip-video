@@ -54,6 +54,7 @@ The CoreML rows above are loaded by a helper process, not by gmclip itself:
 | Helper | Installed as | Source (URL + commit) | Licence | Built by | Pinned how |
 |---|---|---|---|---|---|
 | FluidAudio `fluidaudiocli` | `gmclip-asr-coreml` beside the gmclip executable (in the app bundle: `Contents/MacOS/`, under the bundle's signature) | github.com/FluidInference/FluidAudio @ `88d6d8166880dee1ac7c32c80f8e10cd782f8ca8` | Apache-2.0 | `tools/build_asr_helper.sh` (`swift build -c release` at that commit; links system frameworks only) | by commit, checked by the build script. The binary is built locally and is not reproducible, so it has no SHA-256 pin; gmclip never downloads it. A CI-built, signed helper is not done yet (decision 0060) |
+| ↳ `NemoTextProcessing.xcframework` (inverse text normalisation, linked into the helper) | inside `gmclip-asr-coreml` | github.com/FluidInference/text-processing-rs release `v0.3.0`, a **prebuilt binary** SwiftPM downloads during the helper's build | Apache-2.0 (as GitHub reports the repository; not read by counsel) | FluidInference (not built by gmclip) | by FluidAudio's `Package.swift` at the pinned commit: checksum `76d0ee9a32b1ee2193231299180ca9bc4fc7e98794e771b3d55d66498352d85f` |
 
 The 23 CoreML files were checked against the Hugging Face revision by size and SHA-256 on
 2026-12-05. `tools/fetch_models.sh` and the app's download take a file from FluidAudio's
