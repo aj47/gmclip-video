@@ -54,6 +54,11 @@ pub fn videos(doc: &gmclip_model::Doc, cut: Id<Cut>) -> Vec<Value> {
         .collect()
 }
 
+/// The video the pane shows for `cut` when none is picked: the first one it plays.
+pub fn shown_owner(doc: &gmclip_model::Doc, cut: Id<Cut>) -> Option<String> {
+    plays(doc, cut).into_iter().next().map(|x| x.0)
+}
+
 /// [`transcript_view`] of one video of the project (`owner`, the source picker), the
 /// cut's first video's when `None`: which of its words this cut plays.
 pub fn transcript_view_of(
