@@ -227,6 +227,7 @@ pub const APP_COMMANDS: &[&str] = &[
     "video_thumb",
     "analysis_status",
     "transcript_view",
+    "transcribe_start",
     "cut_output_set",
     "layout_preset",
     "layout_apply_all",
@@ -445,6 +446,24 @@ fn s<'a>(args: &'a Value, k: &str) -> AppResult<&'a str> {
     args.get(k)
         .and_then(Value::as_str)
         .ok_or_else(|| AppError::invalid(format!("`{k}` is required")))
+}
+
+/// An optional string: absent or `null` is `None`, anything else but a string is refused.
+fn opt_s<'a>(args: &'a Value, k: &str) -> AppResult<Option<&'a str>> {
+    match args.get(k) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(v)) => Ok(Some(v)),
+        Some(_) => Err(AppError::invalid(format!("`{k}` is a string"))),
+    }
+}
+
+/// An optional flag (absent or `null`: off), refused when it is not a boolean.
+fn opt_bool(args: &Value, k: &str) -> AppResult<bool> {
+    match args.get(k) {
+        None | Some(Value::Null) => Ok(false),
+        Some(Value::Bool(v)) => Ok(*v),
+        Some(_) => Err(AppError::invalid(format!("`{k}` is true or false"))),
+    }
 }
 
 fn n(args: &Value, k: &str) -> AppResult<f64> {
@@ -2197,6 +2216,15 @@ pub(crate) fn dispatch_inner(ctx: &Ctx, req: &CallRequestWire) -> AppResult<Valu
             a.get("owner").and_then(Value::as_str),
         ),
         "analysis_status" => Ok(crate::analysis::status(core, project_of(req)?)),
+        // A click (the transcript pane's "Transcribe this video") or an agent's call:
+        // one video heard again, never doubled while it is being heard.
+        "transcribe_start" => crate::analysis::transcribe_start(
+            core,
+            project_of(req)?,
+            opt_s(a, "source")?,
+            opt_s(a, "cut")?,
+            opt_bool(a, "force")?,
+        ),
         // The stream edit (decision 0011): topics by word ordinal, the map, framings.
         "stream_overlay" => crate::streamedit::stream_overlay(core, project_of(req)?, s(a, "cut")?),
         "project_map_view" => crate::streamedit::project_map_view(core, project_of(req)?),

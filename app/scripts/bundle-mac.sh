@@ -29,6 +29,20 @@ rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp "$BIN" "$APP/Contents/MacOS/gmclip-app"
 
+echo "== CoreML speech helper (decision 0060; beside gmclip-app, under the bundle's signature)"
+# Built locally by tools/build_asr_helper.sh (FluidAudio at its pinned commit); gmclip
+# never downloads it. A bundle without it cannot transcribe with the Mac's default engine.
+HELPER=
+for h in "$HERE/src-tauri/target/release/gmclip-asr-coreml" "$HERE/src-tauri/target/debug/gmclip-asr-coreml"; do
+  if [ -x "$h" ]; then HELPER=$h; break; fi
+done
+if [ -n "$HELPER" ]; then
+  cp "$HELPER" "$APP/Contents/MacOS/gmclip-asr-coreml"
+  echo "   $(shasum -a 256 "$HELPER" | cut -d' ' -f1)  $HELPER"
+else
+  echo "   WARNING: no gmclip-asr-coreml (run tools/build_asr_helper.sh): this bundle cannot transcribe with CoreML" >&2
+fi
+
 echo "== fonts (the faces captions use, hash-checked; resolved from the bundle at run time)"
 "$BIN" bundle-fonts "$APP/Contents/Resources/fonts"
 
@@ -70,6 +84,8 @@ PLIST
 
 echo "== ad-hoc codesign (no identity)"
 # the requirement names the bundle id, so privacy grants survive a rebuild
+# the helper first, as its own code; the bundle's seal then covers the signed file
+[ ! -f "$APP/Contents/MacOS/gmclip-asr-coreml" ] || codesign --force --sign - --timestamp=none "$APP/Contents/MacOS/gmclip-asr-coreml"
 codesign --force --deep --sign - --timestamp=none -r='designated => identifier "dev.gmclip.app"' "$APP"
 codesign --verify --deep --strict "$APP"
 (cd "$ROOT" && cargo xt assert-no-dev-bridge "$APP")
