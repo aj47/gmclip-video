@@ -23,10 +23,14 @@
 //!   holds back `installed`.
 //!
 //! On a Mac every extra runs on ONNX Runtime, whose pinned archive may be gone (404 since
-//! 2026-11-18, no mirror of the macOS dylib). So there the extras are counted and fetched
-//! only while ONNX Runtime is in the cache; while it is not, a download ends by trying
-//! its archive once (44 MB, not counted in `bytes`) and says so if the server refuses.
-//! `bytes`/`mb` are what a download started now would fetch, and it fetches no more.
+//! 2026-11-18, no mirror of the macOS dylib). So there the extras are counted in `bytes`
+//! only while ONNX Runtime is in the cache. While it is not, a download ends by trying
+//! its archive once: refused, that is reported and nothing else of the extras is fetched;
+//! should it come, the download goes on to the extras that waited for it. `bytes`/`mb`
+//! are what a download started now is sure to fetch (today: all it fetches), and
+//! `extras_bytes` what it could fetch beyond that. A download asked for when only that
+//! try is left (a click on a Mac that has its speech model) makes the try and, refused,
+//! ends `failed` with the reason: nothing was downloaded.
 //!
 //! A CoreML file is first looked for in FluidAudio's own model folder
 //! (`~/Library/Application Support/FluidAudio/Models/parakeet-tdt-0.6b-v3/`): a copy
@@ -706,18 +710,108 @@ fn unavailable_reason(f: &FileFail) -> String {
     }
 }
 
+/// The files of one download: `todo`, of which the first `required` are the default
+/// engine's, and the ONNX Runtime row to try once they are in.
+struct Job {
+    todo: Vec<Todo>,
+    required: usize,
+    probe: Option<&'static ModelEntry>,
+}
+
+/// Runs a download. The required files first: one that cannot be had is the error. Then
+/// the extras, best effort: an extra whose file fails is handed to `skip` and its other
+/// files are not asked for. Then the probe: ONNX Runtime on a Mac that lacks it, and,
+/// when it comes, the extras that waited for it. A pause is the error "paused" wherever
+/// it falls. `progress` gets the bytes of `todo` done so far (`None` past its end) and
+/// the file being fetched.
+fn run(
+    c: &ModelCache,
+    local: Option<&Path>,
+    job: &Job,
+    progress: &dyn Fn(Option<u64>, &str),
+    skip: &dyn Fn(&'static str, &FileFail),
+) -> Result<(), String> {
+    let paused = || PAUSED.load(Ordering::SeqCst);
+    let mut done = 0u64;
+    let mut dropped: Vec<&'static str> = Vec::new();
+    for (i, (e, name, size)) in job.todo.iter().enumerate() {
+        if !dropped.contains(&e.id) {
+            progress(Some(done), name);
+            let pin = e.files.iter().find(|f| f.name == *name).ok_or("pin")?;
+            let at = done;
+            let got = fetch_file(c, e, pin, local, &|got| {
+                progress(Some(at + got.min(*size)), name)
+            });
+            match got {
+                Ok(()) => {}
+                Err(f) if paused() => return Err(f.message),
+                Err(f) if i >= job.required => {
+                    skip(e.id, &f);
+                    dropped.push(e.id);
+                }
+                Err(f) => return Err(f.message),
+            }
+        }
+        done += size;
+    }
+    let Some(ort) = job.probe else {
+        return Ok(());
+    };
+    for pin in ort.files {
+        progress(None, pin.name);
+        match fetch_file(c, ort, pin, None, &|_| {}) {
+            Ok(()) => {}
+            Err(f) if paused() => return Err(f.message),
+            Err(f) => {
+                skip(ort.id, &f);
+                // a download that was only this try says that it got nothing
+                return if job.todo.is_empty() {
+                    Err(format!(
+                        "ONNX Runtime is not available ({}). Transcription does not need it; search by meaning, the voice detector and the word-edge arbiter do",
+                        unavailable_reason(&f)
+                    ))
+                } else {
+                    Ok(())
+                };
+            }
+        }
+    }
+    // ONNX Runtime came: the extras that waited for it, in the same download
+    for (e, name, _) in plan(c, local).extras {
+        if dropped.contains(&e.id) {
+            continue;
+        }
+        progress(None, name);
+        let pin = e.files.iter().find(|f| f.name == name).ok_or("pin")?;
+        match fetch_file(c, e, pin, local, &|_| {}) {
+            Ok(()) => {}
+            Err(f) if paused() => return Err(f.message),
+            Err(f) => {
+                skip(e.id, &f);
+                dropped.push(e.id);
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Starts the download (once at a time); progress goes to the `app` scope.
 ///
 /// The files are the ones `status` counted when it started: the default engine's first
-/// (a failure there fails the download), then the extras, best effort. The result of the
-/// extras is read from `status` (`extras_missing`, `extras_unavailable`) once the `done`
-/// event has come.
+/// (a failure there fails the download), then the extras, best effort. A Mac without
+/// ONNX Runtime then tries its archive, and goes on to the extras that wait for it only
+/// if it comes (`extras_bytes` in all, beyond `bytes`). What became of the extras is read
+/// from `status` (`extras_missing`, `extras_unavailable`) once the `done` event has come.
 pub fn download(core: &Arc<AppCore>) -> AppResult<Value> {
     let c = cache()?;
     let local = fluidaudio_models();
     let p = plan(&c, local.as_deref());
-    let todo: Vec<Todo> = p.todo().copied().collect();
-    if todo.is_empty() {
+    let job = Job {
+        todo: p.todo().copied().collect(),
+        required: p.required.len(),
+        probe: p.probe,
+    };
+    if job.todo.is_empty() && job.probe.is_none() {
         return Ok(json!({"installed": p.installed(), "engine": p.engine.name()}));
     }
     if RUNNING.swap(true, Ordering::SeqCst) {
@@ -726,11 +820,9 @@ pub fn download(core: &Arc<AppCore>) -> AppResult<Value> {
             "the speech model is already downloading",
         ));
     }
-    let total: u64 = todo.iter().map(|x| x.2).sum();
-    let bytes = p.bytes();
-    let engine = p.engine;
-    let required = p.required.len();
-    let probe = p.probe;
+    let total: u64 = job.todo.iter().map(|x| x.2).sum();
+    let started = json!({"started": true, "bytes": p.bytes(), "engine": p.engine.name(),
+                         "probing": job.probe.map(|e| e.id)});
     PAUSED.store(false, Ordering::SeqCst);
     if let Ok(mut g) = UNAVAILABLE.lock() {
         g.clear();
@@ -761,55 +853,15 @@ pub fn download(core: &Arc<AppCore>) -> AppResult<Value> {
                     g.push((id, unavailable_reason(f)));
                 }
             };
+            let r = run(
+                &c,
+                local.as_deref(),
+                &job,
+                &|done, file| publish(ModelsState::Running, done, Some(file), None),
+                &skip,
+            );
             // partial files live in the cache, so a later start resumes them
-            let tmp: PathBuf = c.root().join(".partial");
-            let r = (|| -> Result<(), String> {
-                let mut done = 0u64;
-                // an extra whose file failed: its other files are not asked for
-                let mut dropped: Vec<&'static str> = Vec::new();
-                for (i, (e, name, size)) in todo.iter().enumerate() {
-                    let extra = i >= required;
-                    if !dropped.contains(&e.id) {
-                        publish(ModelsState::Running, Some(done), Some(name), None);
-                        let pin = e.files.iter().find(|f| f.name == *name).ok_or("pin")?;
-                        let at = done;
-                        let got = fetch_file(&c, e, pin, local.as_deref(), &|got| {
-                            publish(
-                                ModelsState::Running,
-                                Some(at + got.min(*size)),
-                                Some(name),
-                                None,
-                            );
-                        });
-                        match got {
-                            Ok(()) => {}
-                            // a pause is a pause, whatever was being fetched
-                            Err(f) if PAUSED.load(Ordering::SeqCst) => return Err(f.message),
-                            Err(f) if extra => {
-                                skip(e.id, &f);
-                                dropped.push(e.id);
-                            }
-                            Err(f) => return Err(f.message),
-                        }
-                    }
-                    done += size;
-                }
-                // a Mac without ONNX Runtime: its archive is tried once, last
-                if let Some(ort) = probe {
-                    for pin in ort.files {
-                        match fetch_file(&c, ort, pin, None, &|_| {}) {
-                            Ok(()) => {}
-                            Err(f) if PAUSED.load(Ordering::SeqCst) => return Err(f.message),
-                            Err(f) => {
-                                skip(ort.id, &f);
-                                break;
-                            }
-                        }
-                    }
-                }
-                Ok(())
-            })();
-            let _ = std::fs::remove_dir_all(tmp.join("ort"));
+            let _ = std::fs::remove_dir_all(c.root().join(".partial").join("ort"));
             RUNNING.store(false, Ordering::SeqCst);
             let paused = PAUSED.swap(false, Ordering::SeqCst);
             match r {
@@ -829,7 +881,7 @@ pub fn download(core: &Arc<AppCore>) -> AppResult<Value> {
                 ),
             }
         });
-    Ok(json!({"started": true, "bytes": bytes, "engine": engine.name()}))
+    Ok(started)
 }
 
 #[cfg(test)]
@@ -1155,6 +1207,91 @@ mod tests {
         let t = std::time::Instant::now();
         assert_eq!(status(), v);
         println!("(again: {:.3} s)", t.elapsed().as_secs_f64());
+    }
+
+    /// A download: the required files first, then the extras best effort. An extra that
+    /// cannot be fetched is skipped with its reason, its other files are not asked for,
+    /// and the download still ends well; a required file that cannot be had is the error.
+    #[test]
+    fn extras_are_best_effort_and_required_files_are_not() {
+        let root = scratch("run");
+        let c = ModelCache::new(root.join("cache")).unwrap();
+        let local = root.join("FluidAudio");
+        std::fs::create_dir_all(local.join("m.mlmodelc/weights")).unwrap();
+        std::fs::write(local.join("m.mlmodelc/weights/weight.bin"), b"weights").unwrap();
+        std::fs::write(local.join("vocab.json"), b"{}").unwrap();
+        let e = tiny_coreml();
+        // an extra with no HTTPS upstream: every fetch of it fails before the network
+        static EXTRA: std::sync::OnceLock<ModelEntry> = std::sync::OnceLock::new();
+        let extra: &'static ModelEntry = EXTRA.get_or_init(|| ModelEntry {
+            id: "test-extra",
+            dir: "models/test-extra",
+            files: Box::leak(Box::new([
+                PinnedFile {
+                    name: "a.onnx",
+                    sha256: "",
+                    size: 5,
+                    upstream: "",
+                },
+                PinnedFile {
+                    name: "b.onnx",
+                    sha256: "",
+                    size: 7,
+                    upstream: "",
+                },
+            ])),
+            ..*REGISTER[0]
+        });
+        let todo = |entries: &[&'static ModelEntry]| -> Vec<Todo> {
+            entries
+                .iter()
+                .flat_map(|e| e.files.iter().map(|f| (*e, f.name, f.size)))
+                .collect()
+        };
+        let seen = std::sync::Mutex::new(Vec::<(Option<u64>, String)>::new());
+        let skipped = std::sync::Mutex::new(Vec::<(&'static str, String)>::new());
+        let progress = |done: Option<u64>, file: &str| {
+            seen.lock().unwrap().push((done, file.to_owned()));
+        };
+        let skip = |id: &'static str, f: &FileFail| {
+            skipped.lock().unwrap().push((id, unavailable_reason(f)));
+        };
+        let job = Job {
+            todo: todo(&[e, extra]),
+            required: e.files.len(),
+            probe: None,
+        };
+        run(&c, Some(&local), &job, &progress, &skip).unwrap();
+        // the required model is whole, from the local copies
+        c.verify(e).unwrap();
+        // the extra was tried once, skipped with its reason, and its second file left
+        assert_eq!(
+            *skipped.lock().unwrap(),
+            [("test-extra", "only HTTPS".to_owned())]
+        );
+        let files: Vec<String> = seen.lock().unwrap().iter().map(|x| x.1.clone()).collect();
+        assert_eq!(
+            files,
+            ["m.mlmodelc/weights/weight.bin", "vocab.json", "a.onnx"]
+        );
+        // progress counts the bytes of the files before the one being fetched
+        assert_eq!(
+            seen.lock().unwrap().iter().map(|x| x.0).collect::<Vec<_>>(),
+            [Some(0), Some(7), Some(9)]
+        );
+        // the same file as a required one fails the download, and nothing is skipped
+        skipped.lock().unwrap().clear();
+        let job = Job {
+            todo: todo(&[extra]),
+            required: extra.files.len(),
+            probe: None,
+        };
+        assert_eq!(
+            run(&c, Some(&local), &job, &progress, &skip).unwrap_err(),
+            "only HTTPS"
+        );
+        assert!(skipped.lock().unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// The Mac's ONNX Runtime archive as the network answers it today (a real request,
