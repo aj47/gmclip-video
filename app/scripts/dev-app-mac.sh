@@ -6,7 +6,8 @@
 #
 #   app/scripts/dev-app-mac.sh [-- gmclip-app args…]
 #
-# Builds nothing: run `cargo build --features custom-protocol` in app/src-tauri first. The
+# Builds nothing: run `cargo build --features custom-protocol` in app/src-tauri first (and
+# `tools/build_asr_helper.sh` once, for the CoreML speech helper it copies in). The
 # ad-hoc signature's requirement names the bundle id rather than the build's hash, so the
 # camera and other grants survive a rebuild (with the hash, macOS refuses them silently).
 set -eu
@@ -19,6 +20,16 @@ APP="$HERE/src-tauri/target/gmclip dev.app"
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS"
 cp "$BIN" "$APP/Contents/MacOS/gmclip-app"
+# The CoreML speech helper (decision 0060) sits beside gmclip-app, where the app looks for
+# it, and is signed before the bundle so the bundle's seal covers it. Without it the Mac's
+# default speech engine cannot run: `tools/build_asr_helper.sh` builds and installs it.
+HELPER="$HERE/src-tauri/target/debug/gmclip-asr-coreml"
+if [ -x "$HELPER" ]; then
+  cp "$HELPER" "$APP/Contents/MacOS/gmclip-asr-coreml"
+  codesign --force --sign - --timestamp=none "$APP/Contents/MacOS/gmclip-asr-coreml"
+else
+  echo "no $HELPER: transcription needs it (tools/build_asr_helper.sh)" >&2
+fi
 cat > "$APP/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
