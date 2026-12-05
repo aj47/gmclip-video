@@ -100,6 +100,22 @@ pub fn eta_s(p: &Progress) -> Option<f64> {
     }
 }
 
+/// The jobs on their threads now, by (project, source): each one's cancel flag. A job
+/// started over another (`transcribe_start` on a source still being analysed) replaces
+/// its entry, and the replaced job no longer writes the source's progress.
+type Running = Arc<Mutex<BTreeMap<(String, String), Arc<AtomicBool>>>>;
+
+/// What [`Analyzer::transcribe_now`] did.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TranscribeAsk {
+    /// A job was started (over a finished or failed one, or one still analysing).
+    Started,
+    /// A job is already hearing the source, or waiting its turn (its phase).
+    Running(String),
+    /// The source has a transcript and `force` was not asked.
+    Transcribed,
+}
+
 /// The app's analysis runner: one job per (project, source), progress kept in memory.
 pub struct Analyzer {
     host: Arc<dyn AnalysisHost>,
@@ -107,7 +123,10 @@ pub struct Analyzer {
     /// load once).
     cli: Option<Arc<CliAnalysis>>,
     state: Mutex<BTreeMap<(String, String), Progress>>,
-    cancels: Mutex<BTreeMap<(String, String), Arc<AtomicBool>>>,
+    cancels: Running,
+    /// One decision to start at a time: two clicks (or a click and an opening project) do
+    /// not both find nothing running.
+    starting: Mutex<()>,
     /// Analysis threads alive (shutdown waits for them: a thread inside ONNX Runtime when
     /// the process exits trips its static teardown).
     running: Arc<(Mutex<usize>, std::sync::Condvar)>,
@@ -165,7 +184,8 @@ impl Analyzer {
             host,
             cli: None,
             state: Mutex::new(BTreeMap::new()),
-            cancels: Mutex::new(BTreeMap::new()),
+            cancels: Arc::default(),
+            starting: Mutex::new(()),
             running: Arc::new((Mutex::new(0), std::sync::Condvar::new())),
             asr_gate: Arc::new(Mutex::new(())),
         }
@@ -247,16 +267,76 @@ impl Analyzer {
         }
     }
 
+    /// Whether a job for this source is on its thread now, and its phase.
+    fn alive(&self, project: &str, source: &str) -> Option<String> {
+        let key = (project.to_owned(), source.to_owned());
+        if !self.cancels.lock().ok()?.contains_key(&key) {
+            return None;
+        }
+        Some(self.state.lock().ok()?.get(&key)?.phase.clone())
+    }
+
+    /// Whether a job is hearing this source now or waiting its turn to.
+    fn hearing(&self, project: &str, source: &str) -> Option<String> {
+        self.alive(project, source)
+            .filter(|ph| ph == "transcribing" || ph == "queued")
+    }
+
+    /// Asks the job on this source (one past its transcription: still analysing) to stop;
+    /// the job started after it owns the source's progress from here.
+    fn supersede(&self, project: &str, source: &str) {
+        if let Ok(g) = self.cancels.lock()
+            && let Some(c) = g.get(&(project.to_owned(), source.to_owned()))
+        {
+            c.store(true, Ordering::Relaxed);
+        }
+    }
+
+    /// Transcribes one source because someone asked (`transcribe_start`: the transcript
+    /// pane's button, an agent). A job hearing it or waiting its turn is reported, not
+    /// doubled; a source that has its words is left alone unless `force`. Otherwise a new
+    /// job starts with the ASR forced, over whatever the last one left (its `asr_error`
+    /// too).
+    pub fn transcribe_now(
+        &self,
+        core: &Arc<AppCore>,
+        project: &str,
+        sid: &str,
+        s: &Source,
+        force: bool,
+    ) -> TranscribeAsk {
+        let _one = self
+            .starting
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(phase) = self.hearing(project, sid) {
+            return TranscribeAsk::Running(phase);
+        }
+        if !force && core.project(project).is_ok_and(|p| has_words(&p, sid)) {
+            return TranscribeAsk::Transcribed;
+        }
+        self.supersede(project, sid);
+        self.start(core, project, sid, s, true);
+        TranscribeAsk::Started
+    }
+
     /// After the speech model is installed: transcribe the sources that went without.
     pub fn retry_after_models(&self, core: &Arc<AppCore>) {
+        let _one = self
+            .starting
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         for p in core.projects() {
             let pid = p.info.id.clone();
             let doc = p.handle.snapshot().doc.clone();
             for (sid, s) in owners(&doc) {
                 let s = &s;
-                if has_words(&p, &sid) {
+                // one already being heard (a click on "Transcribe this video" got there
+                // first) finds the model itself
+                if has_words(&p, &sid) || self.hearing(&pid, &sid).is_some() {
                     continue;
                 }
+                self.supersede(&pid, &sid);
                 if let Ok(mut g) = self.state.lock() {
                     g.remove(&(pid.clone(), sid.clone()));
                 }
@@ -268,6 +348,10 @@ impl Analyzer {
     /// Starts analysis for every source of a project that lacks a transcript or energy
     /// (and has no job running this session).
     pub fn ensure(&self, core: &Arc<AppCore>, project: &str) {
+        let _one = self
+            .starting
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let Ok(p) = core.project(project) else { return };
         let doc = p.handle.snapshot().doc.clone();
         let owners = owners(&doc);
@@ -359,11 +443,23 @@ impl Analyzer {
         });
         let weak = Arc::downgrade(core);
         let (project, sid) = (project.to_owned(), sid.to_owned());
-        /// Counts this thread out when it ends, however it ends.
-        struct Alive(Arc<(Mutex<usize>, std::sync::Condvar)>);
+        /// Counts this thread out when it ends, however it ends, and takes its job out of
+        /// the running ones (unless a later job of the source has taken its place).
+        struct Alive {
+            count: Arc<(Mutex<usize>, std::sync::Condvar)>,
+            jobs: Running,
+            key: (String, String),
+            cancel: Arc<AtomicBool>,
+        }
         impl Drop for Alive {
             fn drop(&mut self) {
-                let (m, cv) = &*self.0;
+                if let Ok(mut g) = self.jobs.lock()
+                    && g.get(&self.key)
+                        .is_some_and(|c| Arc::ptr_eq(c, &self.cancel))
+                {
+                    g.remove(&self.key);
+                }
+                let (m, cv) = &*self.count;
                 if let Ok(mut n) = m.lock() {
                     *n = n.saturating_sub(1);
                 }
@@ -373,7 +469,12 @@ impl Analyzer {
         if let Ok(mut n) = self.running.0.lock() {
             *n += 1;
         }
-        let alive = Alive(Arc::clone(&self.running));
+        let alive = Alive {
+            count: Arc::clone(&self.running),
+            jobs: Arc::clone(&self.cancels),
+            key: (project.clone(), sid.clone()),
+            cancel: Arc::clone(&cancel),
+        };
         let _ = std::thread::Builder::new()
             .name("gmclip-analysis".into())
             .spawn(move || {
@@ -382,18 +483,38 @@ impl Analyzer {
                 let r = run(
                     &core, &project, &sid, &audio, total, force_asr, from, &cancel,
                 );
-                let an = &core.analysis;
-                match r {
-                    Ok(()) => an.set(&core, &project, &sid, |p| {
-                        p.phase = "done".into();
-                        p.done_s = p.total_s;
-                    }),
-                    Err(e) => an.set(&core, &project, &sid, |p| {
-                        p.phase = "failed".into();
-                        p.error = Some(e);
-                    }),
-                }
+                core.analysis.finish(&core, &project, &sid, &cancel, r);
             });
+    }
+
+    /// The end of a job: `done` or `failed` on its source's progress, unless a job started
+    /// after it (`transcribe_start` while this one was analysing) has the progress now.
+    /// Decided under the jobs' lock, so the later job's first write cannot land before.
+    fn finish(
+        &self,
+        core: &AppCore,
+        project: &str,
+        sid: &str,
+        cancel: &Arc<AtomicBool>,
+        r: Result<(), String>,
+    ) {
+        let Ok(g) = self.cancels.lock() else { return };
+        if !g
+            .get(&(project.to_owned(), sid.to_owned()))
+            .is_some_and(|c| Arc::ptr_eq(c, cancel))
+        {
+            return;
+        }
+        match r {
+            Ok(()) => self.set(core, project, sid, |p| {
+                p.phase = "done".into();
+                p.done_s = p.total_s;
+            }),
+            Err(e) => self.set(core, project, sid, |p| {
+                p.phase = "failed".into();
+                p.error = Some(e);
+            }),
+        }
     }
 }
 
@@ -652,6 +773,72 @@ pub fn owners(doc: &gmclip_model::Doc) -> Vec<(String, Source)> {
         }
     }
     owners
+}
+
+/// `transcribe_start {source?, cut?, force?}`: the transcript pane's "Transcribe this
+/// video" (and an agent's way to the same job). Hears one video of the open project
+/// through the app's analyzer with the ASR forced. `source` is a source or a sync group (a
+/// group's member is heard as its group); without it, the video the pane shows for `cut`
+/// (the first one the cut plays), else the project's only video.
+///
+/// Safe to ask twice: a job hearing the video or waiting its turn is reported (`running`),
+/// and a video that has its words is left alone (`transcript`) unless `force`. A start
+/// clears what the last try left, its `asr_error` too.
+pub fn transcribe_start(
+    core: &Arc<AppCore>,
+    project: &str,
+    source: Option<&str>,
+    cut: Option<&str>,
+    force: bool,
+) -> crate::error::AppResult<Value> {
+    use crate::error::AppError;
+    let p = core.project(project)?;
+    let doc = p.handle.snapshot().doc.clone();
+    let all = owners(&doc);
+    let asked = match (source, cut) {
+        (Some(o), _) => Some(group_of(&doc, o).unwrap_or_else(|| o.to_owned())),
+        (None, Some(c)) => {
+            let cid: gmclip_model::Id<gmclip_model::entities::Cut> = crate::planner::ulid_id(c)?;
+            doc.get(cid)
+                .ok_or_else(|| AppError::not_found("no such cut"))?;
+            crate::transcript::shown_owner(&doc, cid)
+        }
+        (None, None) => None,
+    };
+    let found = match asked {
+        Some(o) => Some(
+            all.into_iter()
+                .find(|(sid, _)| *sid == o)
+                .ok_or_else(|| AppError::not_found("no such video in this project"))?,
+        ),
+        // a cut that plays nothing yet: the project's video, when it has only one
+        None if all.len() == 1 => all.into_iter().next(),
+        None => None,
+    };
+    let Some((sid, s)) = found else {
+        return Err(AppError::invalid(
+            "`source` is required: which video to transcribe",
+        ));
+    };
+    let asked = core.analysis.transcribe_now(core, project, &sid, &s, force);
+    let phase = match &asked {
+        TranscribeAsk::Running(ph) => Some(ph.as_str()),
+        _ => None,
+    };
+    Ok(json!({
+        "source": sid,
+        "started": asked == TranscribeAsk::Started,
+        "running": phase.is_some(),
+        "phase": phase,
+        "transcript": asked == TranscribeAsk::Transcribed,
+    }))
+}
+
+/// The sync group a source is a member of (its words are the group's).
+fn group_of(doc: &gmclip_model::Doc, source: &str) -> Option<String> {
+    doc.iter::<gmclip_model::entities::SyncMember>()
+        .find(|m| m.source.0.to_string() == source)
+        .map(|m| m.group.0.to_string())
 }
 
 pub fn status(core: &AppCore, project: &str) -> Value {

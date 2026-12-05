@@ -89,6 +89,10 @@ pub const COMMANDS: &[(&str, &str)] = &[
         "analysis_status",
         "Transcription and analysis state of the project's videos.",
     ),
+    (
+        "transcribe_start",
+        "Transcribes one video of the project in the background (analysis_status shows its progress); one already being heard is reported, not started twice. Args: {source?, cut?, force?}.",
+    ),
     // videos
     (
         "video_inspect",

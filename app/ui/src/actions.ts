@@ -668,6 +668,16 @@ export interface TranscriptData {
   videos?: { owner: string; name: string; in_cut: boolean }[];
 }
 
+/** What `transcribe_start` did for `source`: started a job, found one already hearing it
+ * (`running`, in `phase`), or found its words there (`transcript`). */
+export interface TranscribeStarted {
+  source: string;
+  started: boolean;
+  running: boolean;
+  phase: "queued" | "transcribing" | null;
+  transcript: boolean;
+}
+
 /** A topic band on the stream edit's transcript (decision 0011), by word ordinal. */
 export interface TopicBand {
   id: string;
@@ -1352,6 +1362,12 @@ export const actions = {
   videoThumb: (path: string) => call<{ w: number; h: number; rgb: string; from: "cache" | "proxy" | "file" } | null>("video_thumb", { path }),
   transcript: (project: string, cut: string, owner?: string | null) =>
     call<TranscriptData>("transcript_view", owner ? { cut, owner } : { cut }, project),
+  /** "Transcribe this video" (the Words pane): hears one video of the project in the
+   * background. `source` is the video the pane shows (a source or a same-recording
+   * group); without it, the cut's. One already being heard is reported (`running`), never
+   * started twice, and one that has its words is left alone (`transcript`) unless `force`. */
+  transcribeStart: (project: string, cut: string, source?: string | null, force = false) =>
+    call<TranscribeStarted>("transcribe_start", { cut, ...(source ? { source } : {}), ...(force ? { force } : {}) }, project),
   info: () => call<{ version: string; library: string; exports: string; dev_bridge: boolean; autorun?: string }>("app_info"),
   appReady: () => call("app_ready"),
   frameSocket: () => call<{ port: number; token: string; generation?: number }>("app_frame_socket"),

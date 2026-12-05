@@ -69,7 +69,7 @@ export function Transcript() {
     const v = cutView();
     return v ? { p: v.project, c: v.cut, rev: v.rev, tick: analysisTick(), o: trOwner() } : undefined;
   };
-  const [data] = createResource(key, async (k) => (await attempt(() => actions.transcript(k.p, k.c, k.o))) ?? null);
+  const [data, { refetch: refetchData }] = createResource(key, async (k) => (await attempt(() => actions.transcript(k.p, k.c, k.o))) ?? null);
   // Keep the last good data while a refetch runs (no flash of "loading"); shared with the
   // global keys. A different cut (or video) starts empty.
   createEffect(on(() => cutView()?.cut, () => setTrOwner(null)));
@@ -625,6 +625,38 @@ export function Transcript() {
   }, { defer: true }));
 
   const progress = () => d()?.progress ?? data()?.progress ?? null;
+  // No words (AJ 2026-12-05: "there should be a button here for me to run transcription/
+  // download models"): the pane says so, and unless the video is being heard or waiting
+  // its turn it offers the next step under that line. Why the last try gave no words
+  // stays after the run has ended (`asr_error` is kept for the session); the progress
+  // strip above is for work going on.
+  const hearing = () => progress()?.phase === "transcribing" || progress()?.phase === "queued";
+  const failure = () => {
+    const p = progress();
+    return p ? (p.asr_error ?? (p.phase === "failed" ? p.error : null)) : null;
+  };
+  /** The video the offer is for and how its last try ended: the speech model is looked
+   * for again when this changes (not on every edit: the check reads the model files). */
+  const offerKey = () => {
+    const v = cutView();
+    const t = d();
+    return v && t && !t.text.length && !hearing() ? `${v.project}:${v.cut}:${t.owner ?? ""}:${progress()?.phase ?? ""}:${failure() ?? ""}` : null;
+  };
+  let emptyEl: HTMLDivElement | undefined;
+  const [starting, setStarting] = createSignal(false);
+  const transcribe = async () => {
+    const v = cutView();
+    const t = d();
+    if (!v || !t || starting()) return;
+    setStarting(true);
+    // a video heard before with no words in it: hear it again from the start
+    const r = await attempt(() => actions.transcribeStart(v.project, v.cut, t.owner ?? trOwner(), t.state === "ok"));
+    setStarting(false);
+    if (!r) return;
+    // the button goes while it listens: keep the keyboard in the pane
+    emptyEl?.focus({ preventScroll: true });
+    void refetchData();
+  };
   const selInfo = () => {
     const t = d();
     const s = sel();
@@ -711,11 +743,11 @@ export function Transcript() {
           </button>
         </Show>
       </div>
-      <Show when={progress() && progress()!.phase !== "done"}>
+      <Show when={progress() && progress()!.phase !== "done" && !(progress()!.phase === "failed" && n() === 0)}>
         <div class="tr-progress" data-testid="transcribing">
           <Show
-            when={!progress()!.asr_error && progress()!.phase !== "failed"}
-            fallback={<ModelMissing why={progress()!.asr_error ?? progress()!.error ?? ""} />}
+            when={progress()!.phase !== "failed"}
+            fallback={<span class="muted" data-testid="analysis-stopped">The audio analysis stopped: {progress()!.error ?? progress()!.asr_error ?? "unknown"}</span>}
           >
             <span>{progress()!.phase === "transcribing" ? "Transcribing…" : progress()!.phase === "queued" ? "Waiting for the other videos to be transcribed…" : "Analysing audio…"}</span>
             <progress max={Math.max(1, progress()!.total_s)} value={progress()!.phase === "transcribing" ? progress()!.done_s : progress()!.total_s} />
@@ -824,9 +856,14 @@ export function Transcript() {
       <Show
         when={n() > 0}
         fallback={
-          <p class="empty" data-testid="transcript-empty">
-            {progress()?.phase === "transcribing" ? "Listening… the first words appear in a few seconds." : progress()?.phase === "queued" ? "Waiting its turn: videos are transcribed one at a time." : "No transcript for this video yet."}
-          </p>
+          <div class="tr-empty" data-testid="transcript-empty" tabindex="-1" ref={emptyEl}>
+            <p class="empty" role="status">
+              {progress()?.phase === "transcribing" ? "Listening… the first words appear in a few seconds." : progress()?.phase === "queued" ? "Waiting its turn: videos are transcribed one at a time." : d()?.state === "ok" ? "No words were heard in this video." : "No transcript for this video yet."}
+            </p>
+            <Show when={offerKey()}>
+              <TranscribeOffer check={offerKey()!} why={failure()} again={d()?.state === "ok"} busy={starting()} onStart={() => void transcribe()} />
+            </Show>
+          </div>
         }
       >
         <div class="tr-body" ref={pane} tabindex="0" role="listbox" aria-label="Transcript words" aria-multiselectable="true" onKeyDown={onKey} data-testid="transcript">
@@ -944,34 +981,65 @@ export function Transcript() {
   );
 }
 
-/** No transcript: says why; when the speech model is missing, offers to download it (a
- *  click — never a silent download), with progress. */
-function ModelMissing(props: { why: string }) {
-  const [st, { refetch }] = createResource(async () => (await attempt(actions.modelsStatus)) ?? null);
+/** Under the empty pane's line: "Transcribe this video" when the speech model is on this
+ *  machine (with why the last try gave no words, so a retry is one click), else the offer
+ *  to download it (a click — never a silent download) with its size, progress and Pause /
+ *  Resume. When the download ends the app transcribes what waited for it; the button is
+ *  there if it does not. `check` changes when the model should be looked for again. */
+function TranscribeOffer(props: { check: string; why: string | null; again: boolean; busy: boolean; onStart: () => void }) {
+  const [st, { refetch }] = createResource(() => props.check, async () => (await attempt(actions.modelsStatus)) ?? null);
   const p = () => modelsProgress();
+  // the download ended (or stopped): what is installed now
+  createEffect(on(() => p()?.state, (s) => { if (s === "done" || s === "failed" || s === "paused") void refetch(); }, { defer: true }));
+  const running = () => p()?.state === "running" || (!p() && !!st()?.running);
   const pct = () => {
     const x = p();
-    return x?.total ? Math.round((100 * (x.done ?? 0)) / x.total) : 0;
+    return x?.total ? Math.min(100, Math.round((100 * (x.done ?? 0)) / x.total)) : 0;
+  };
+  const download = async () => {
+    await attempt(actions.modelsDownload);
+    void refetch();
   };
   return (
-    <span class="model-missing">
-      <Show
-        when={st() && !st()!.installed}
-        fallback={<span class="muted">No transcript: {props.why}</span>}
-      >
-        <span class="muted">The speech model is not on {thisMachine} yet.</span>
-        <Show
-          when={p()?.state === "running" || st()!.running}
-          fallback={
-            <button type="button" class="primary" data-testid="download-model" onClick={() => void attempt(actions.modelsDownload).then(() => refetch())}>
-              Download speech model ({st()!.mb} MB)
-            </button>
-          }
-        >
-          <span>Downloading… {pct()}%</span>
-          <progress max="100" value={pct()} />
-        </Show>
+    <div class="tr-offer" data-testid="transcribe-offer">
+      <Show when={st()} fallback={<p class="muted">Checking the speech model…</p>}>
+        {(s) => (
+          <Show
+            when={s().installed}
+            fallback={
+              <>
+                <p class="muted">The speech model is not on {thisMachine} yet.</p>
+                <Show
+                  when={running()}
+                  fallback={
+                    <>
+                      <Show when={p()?.state === "failed" && p()?.error}>
+                        <p class="err" data-testid="download-error">{p()!.error}</p>
+                      </Show>
+                      <Button variant="primary" size="sm" data-testid="download-model" onClick={() => void download()}>
+                        {(s().partial_bytes ?? 0) > 0 || p()?.state === "paused" ? "Resume download" : `Download speech model (${s().mb ?? 0} MB)`}
+                      </Button>
+                    </>
+                  }
+                >
+                  <span class="row">
+                    <span data-testid="download-progress">Downloading… {pct()}%</span>
+                    <Button variant="ghost" size="sm" icon="pause" data-testid="download-pause" onClick={() => void attempt(actions.modelsPause)}>Pause</Button>
+                  </span>
+                  <progress max="100" value={pct()} aria-label="Speech model download" />
+                </Show>
+              </>
+            }
+          >
+            <Show when={props.why}>
+              <p class="tr-why" data-testid="transcribe-error">The last try stopped: {props.why}</p>
+            </Show>
+            <Button variant="primary" size="sm" icon="audio-lines" data-testid="transcribe-start" disabled={props.busy} aria-busy={props.busy} onClick={() => props.onStart()}>
+              {props.again ? "Transcribe again" : "Transcribe this video"}
+            </Button>
+          </Show>
+        )}
       </Show>
-    </span>
+    </div>
   );
 }

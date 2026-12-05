@@ -1486,6 +1486,45 @@
   color: var(--text-3);
   font-size: var(--fs-12);
 }
+/* The Words pane with no words: its line, then what to do about it (transcribe the
+ * video, or get the speech model first). */
+.tr-empty {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  outline: none;
+}
+.side .tr-empty p.empty {
+  margin-bottom: var(--s-3);
+}
+.tr-offer {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: var(--s-2);
+  box-sizing: border-box;
+  max-width: 100%;
+  padding: 0 var(--s-4) var(--s-4);
+  text-align: center;
+  font-size: var(--fs-12);
+}
+.tr-offer p {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+.tr-offer .tr-why {
+  color: var(--text-2);
+}
+.tr-offer .err {
+  color: var(--danger);
+}
+.tr-offer .row {
+  justify-content: center;
+}
+.tr-offer progress {
+  width: 180px;
+  max-width: 100%;
+}
 .inspector,
 .story,
 .layout-panel,
