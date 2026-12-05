@@ -1017,7 +1017,7 @@ function TranscribeOffer(props: { check: string; why: string | null; again: bool
                         <p class="err" data-testid="download-error">{p()!.error}</p>
                       </Show>
                       <Button variant="primary" size="sm" data-testid="download-model" onClick={() => void download()}>
-                        {(s().partial_bytes ?? 0) > 0 || p()?.state === "paused" ? "Resume download" : `Download speech model (${s().mb ?? 0} MB)`}
+                        {(s().partial_bytes ?? 0) > 0 || p()?.state === "paused" ? "Resume download" : (s().bytes ?? 0) === 0 && (s().local_bytes ?? 0) > 0 ? "Set up speech model" : `Download speech model (${s().mb ?? 0} MB)`}
                       </Button>
                     </>
                   }

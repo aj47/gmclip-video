@@ -1105,6 +1105,16 @@ export interface ModelsStatus {
   error?: string;
   partial_bytes?: number;
   licences?: { id: string; weights: string; code: string }[];
+  /** This platform's default speech engine, and the one that would hear now. */
+  engine?: "coreml" | "onnx";
+  active_engine?: "coreml" | "onnx" | null;
+  /** macOS: whether the CoreML helper was found beside the app (null elsewhere). */
+  helper?: boolean | null;
+  /** Bytes a download takes from a copy already on this machine instead of the network. */
+  local_bytes?: number;
+  extras_missing?: string[];
+  extras_bytes?: number;
+  extras_unavailable?: string[];
 }
 
 export interface SummaryLine {
