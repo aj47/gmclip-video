@@ -30,7 +30,7 @@ Transcription was impossible on a Mac that did not already have ONNX Runtime. Th
 - **Short clips.** A clip under about 1.5 s that stops mid-word is heard unreliably (words added at the cut, or none): measured on 0.35–1.0 s cuts of one sentence. A join check whose part starts at its source's first half second can fail on it.
 - `sandbox-exec` is deprecated by Apple, though shipped; an App-Sandboxed gmclip would need another way to confine the helper.
 - The download's `done` event does not carry what happened to the extras (its schema is the UI's generated `events.ts`): read `models_status`. The download was not run from the app's window: its loop is tested with small models (required first, an extra that fails skipped, a local copy, the refused archive against the real server), the thread and events around it are not.
-- Windows and Linux: compiled paths unchanged in intent, tested on macOS only.
+- Windows and Linux: run on macOS only. Type-checked and linted for Windows from the Mac (`tools/check_windows.sh`: the workspace passes; the app stops on dead code in `tests/sessions.rs`, a file this change does not touch).
 
 ## Sections changed
 - `spec/SPEC.md` §9: the ASR row (an engine per platform; the helper, its sandbox and its pins), the "If K4 fires" bullet.
