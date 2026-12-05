@@ -417,6 +417,36 @@ impl VerifiedModel {
     pub fn file(&self, name: &str) -> PathBuf {
         self.dir.join(name)
     }
+
+    /// Checks every file again, where it was verified: for an engine that reads the
+    /// files anew on each call (the CoreML helper) instead of holding them in memory.
+    pub fn verify_again(&self) -> Result<(), MlError> {
+        verify_dir(&self.dir, self.entry, &|| false)
+    }
+
+    /// What the files look like now ([`stamp`]).
+    pub fn stamp(&self) -> Option<Stamp> {
+        stamp(&self.dir, self.entry)
+    }
+}
+
+/// Each pin's length and modification time, in register order.
+pub type Stamp = Vec<(u64, Option<std::time::SystemTime>)>;
+
+/// What `e`'s files under `dir` look like now: `None` unless every pin is a regular file
+/// reached through real directories. Cheap (no hashing), so **not a verification**: it
+/// tells a caller that has verified the files whether they have been touched since.
+pub fn stamp(dir: &Path, e: &ModelEntry) -> Option<Stamp> {
+    e.files
+        .iter()
+        .map(|f| {
+            let p = real_file(dir, &pin_path(f.name).ok()?)?;
+            let m = fs::symlink_metadata(p).ok()?;
+            m.file_type()
+                .is_file()
+                .then(|| (m.len(), m.modified().ok()))
+        })
+        .collect()
 }
 
 /// The model cache.
@@ -494,17 +524,13 @@ impl ModelCache {
         stop: &dyn Fn() -> bool,
     ) -> Result<VerifiedModel, MlError> {
         let dir = self.dir(e);
-        if fs::symlink_metadata(&dir)
-            .map(|m| !m.file_type().is_dir())
-            .unwrap_or(true)
-        {
-            return Err(MlError::ModelMissing(e.id.to_owned()));
-        }
-        only_pins(&dir, "", e)?;
-        for f in e.files {
-            check_file(&dir.join(pin_path(f.name)?), f, stop)?;
-        }
+        verify_dir(&dir, e, stop)?;
         Ok(VerifiedModel { entry: e, dir })
+    }
+
+    /// What `e`'s files look like now ([`stamp`]).
+    pub fn stamp(&self, e: &ModelEntry) -> Option<Stamp> {
+        stamp(&self.dir(e), e)
     }
 
     /// The pins of `e` a download has to fetch: none when the model verifies; else every
@@ -655,6 +681,21 @@ fn real_file(dir: &Path, rel: &Path) -> Option<PathBuf> {
         }
     }
     Some(dir.join(rel))
+}
+
+/// [`ModelCache::verify_until`] of the model directory `dir`.
+fn verify_dir(dir: &Path, e: &ModelEntry, stop: &dyn Fn() -> bool) -> Result<(), MlError> {
+    if fs::symlink_metadata(dir)
+        .map(|m| !m.file_type().is_dir())
+        .unwrap_or(true)
+    {
+        return Err(MlError::ModelMissing(e.id.to_owned()));
+    }
+    only_pins(dir, "", e)?;
+    for f in e.files {
+        check_file(&dir.join(pin_path(f.name)?), f, stop)?;
+    }
+    Ok(())
 }
 
 /// A pin's name as a path under its model directory. The name must already be the safe
@@ -1299,6 +1340,21 @@ mod tests {
         // a cancelled check stops
         fs::write(dir.join("m.mlmodelc/model.mil"), b"program").unwrap();
         assert!(cache.missing_files(tree()).is_empty());
+        // a verified model can be checked again in place, and says when it was touched
+        let m = cache.verify(tree()).unwrap();
+        let before = m.stamp().unwrap();
+        assert_eq!(cache.stamp(tree()), Some(before.clone()));
+        assert_eq!(before.len(), 3);
+        m.verify_again().unwrap();
+        fs::write(dir.join("vocab.json"), b"{ }").unwrap();
+        assert_ne!(m.stamp(), Some(before));
+        assert_eq!(
+            m.verify_again().unwrap_err(),
+            MlError::Refused(NOT_OUR_MODEL)
+        );
+        fs::remove_file(dir.join("vocab.json")).unwrap();
+        assert_eq!(m.stamp(), None);
+        assert!(matches!(m.verify_again(), Err(MlError::ModelMissing(_))));
         assert_eq!(
             cache.verify_until(tree(), &|| true).unwrap_err(),
             MlError::Cancelled
@@ -1324,6 +1380,7 @@ mod tests {
         );
         // what is behind the link is not installed, however right its bytes are
         assert!(!cache.looks_installed(tree()));
+        assert_eq!(cache.stamp(tree()), None);
         let todo: Vec<&str> = cache.missing_files(tree()).iter().map(|f| f.name).collect();
         assert_eq!(
             todo,

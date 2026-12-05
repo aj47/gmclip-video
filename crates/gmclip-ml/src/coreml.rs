@@ -23,6 +23,10 @@
 //!   load by deleting the model folder and downloading it again from Hugging Face's
 //!   `main`; the helper has no offline switch, so the sandbox is what keeps a download
 //!   "a click, never silent" and the pinned files the only ones ever loaded;
+//! - the helper reads the model files anew on every call, so before each one the files'
+//!   lengths and modification times are compared with what they were when last
+//!   verified, and a set that was touched is verified again (and refused if it is no
+//!   longer the pins) before the helper sees it;
 //! - the cancel token is polled while it runs and the process is killed on cancel;
 //! - the result is the JSON file it writes. The helper exits 0 even when it failed, so a
 //!   missing or unreadable result is the failure signal; that is tried once more, as
@@ -42,7 +46,7 @@ use gmclip_analysis::pcm::VOICE_RATE;
 use gmclip_analysis::span::samples_to_flicks;
 use gmclip_model::Flicks;
 
-use crate::models::{PARAKEET_TDT_V3_COREML, VerifiedModel};
+use crate::models::{PARAKEET_TDT_V3_COREML, Stamp, VerifiedModel};
 use crate::parakeet::ParakeetAsr;
 use crate::{Asr, AsrChunk, AsrModelId, AsrWord, CancelToken, EpReport, MlError};
 
@@ -277,6 +281,9 @@ pub struct CoremlParakeetAsr {
     helper: PathBuf,
     /// The verified model directory, canonical.
     model_dir: PathBuf,
+    model: VerifiedModel,
+    /// What the model files looked like when they were last verified.
+    verified: Mutex<Option<Stamp>>,
     revision: String,
     timeout: Duration,
     /// One helper at a time: each holds the whole model in memory.
@@ -317,6 +324,8 @@ impl CoremlParakeetAsr {
         Ok(Self {
             helper,
             model_dir,
+            verified: Mutex::new(model.stamp()),
+            model: model.clone(),
             revision: revision(),
             timeout: RUN_TIMEOUT,
             running: Mutex::new(()),
@@ -402,6 +411,20 @@ impl CoremlParakeetAsr {
         }
     }
 
+    /// The model files are still the ones that were verified: untouched since, or
+    /// verified again now. The helper loads them from disk on every call.
+    fn check_models(&self) -> Result<(), MlError> {
+        let now = self.model.stamp();
+        let mut seen = self.verified.lock().unwrap_or_else(|p| p.into_inner());
+        if now.is_some() && *seen == now {
+            return Ok(());
+        }
+        *seen = None;
+        self.model.verify_again()?;
+        *seen = self.model.stamp();
+        Ok(())
+    }
+
     /// Words of `pcm` heard at `gain`, on the source clock.
     fn hear(
         &self,
@@ -430,6 +453,7 @@ impl CoremlParakeetAsr {
                 }
             }
         };
+        self.check_models()?;
         let scratch = Scratch::new()?;
         let wav = scratch.0.join("in.wav");
         let json = scratch.0.join("out.json");
@@ -672,7 +696,29 @@ mod tests {
         use super::*;
         use std::os::unix::fs::PermissionsExt;
 
-        /// A scratch root with an (empty) model directory of the name the engine wants.
+        /// A model of the tests' own under the CoreML row's id: two small pins, one
+        /// nested, in a folder of the name the engine wants.
+        fn tiny() -> &'static crate::models::ModelEntry {
+            static E: std::sync::OnceLock<crate::models::ModelEntry> = std::sync::OnceLock::new();
+            E.get_or_init(|| {
+                let pin = |name: &'static str, body: &[u8]| crate::models::PinnedFile {
+                    name,
+                    sha256: Box::leak(crate::sha256::hex(body).into_boxed_str()),
+                    size: body.len() as u64,
+                    upstream: "",
+                };
+                crate::models::ModelEntry {
+                    dir: "coreml/parakeet-tdt-0.6b-v3",
+                    files: Box::leak(Box::new([
+                        pin("Encoder.mlmodelc/weights/weight.bin", b"weights"),
+                        pin("parakeet_vocab.json", b"{}"),
+                    ])),
+                    ..PARAKEET_TDT_V3_COREML
+                }
+            })
+        }
+
+        /// A scratch cache holding [`tiny`], installed and verified.
         struct Rig {
             root: PathBuf,
             model: VerifiedModel,
@@ -692,14 +738,20 @@ mod tests {
                 SEQ.fetch_add(1, Ordering::Relaxed)
             ));
             let _ = fs::remove_dir_all(&root);
-            let dir = root.join("coreml").join(FLUIDAUDIO_FOLDER);
-            fs::create_dir_all(&dir).unwrap();
+            fs::create_dir_all(&root).unwrap();
+            let cache = crate::models::ModelCache::new(&root).unwrap();
+            for (name, body) in [
+                ("Encoder.mlmodelc/weights/weight.bin", &b"weights"[..]),
+                ("parakeet_vocab.json", b"{}"),
+            ] {
+                let src = root.join("src");
+                fs::write(&src, body).unwrap();
+                cache.install_local_copy(tiny(), name, &src).unwrap();
+                fs::remove_file(&src).unwrap();
+            }
             Rig {
+                model: cache.verify(tiny()).unwrap(),
                 root,
-                model: VerifiedModel {
-                    entry: &PARAKEET_TDT_V3_COREML,
-                    dir,
-                },
             }
         }
 
@@ -723,15 +775,10 @@ mod tests {
             (0..16_000).map(|i| (i as f32 * 0.05).sin() * 0.1).collect()
         }
 
-        fn scratch_dirs() -> usize {
-            let mine = format!("gmclip-asr-{}-", std::process::id());
-            fs::read_dir(std::env::temp_dir())
-                .unwrap()
-                .filter(|e| {
-                    e.as_ref()
-                        .is_ok_and(|e| e.file_name().to_string_lossy().starts_with(&mine))
-                })
-                .count()
+        /// The scratch directory a fake helper said it was given (`dirname "$WAV" >
+        /// "$HERE/dir"`).
+        fn scratch_of(rig: &Rig) -> PathBuf {
+            PathBuf::from(fs::read_to_string(rig.root.join("dir")).unwrap().trim())
         }
 
         #[test]
@@ -811,9 +858,11 @@ mod tests {
         #[test]
         fn a_helper_that_fails_is_an_error_and_is_not_run_again() {
             let rig = new_rig("exit");
-            let h = helper(&rig, "echo run >> \"$HERE/runs\"\nexit 3");
+            let h = helper(
+                &rig,
+                "echo run >> \"$HERE/runs\"\ndirname \"$WAV\" > \"$HERE/dir\"\nexit 3",
+            );
             let asr = CoremlParakeetAsr::new(&h, &rig.model).unwrap();
-            let before = scratch_dirs();
             assert_eq!(
                 asr.transcribe(&second(), Flicks::ZERO, &CancelToken::default())
                     .unwrap_err(),
@@ -821,7 +870,8 @@ mod tests {
             );
             assert_eq!(fs::read_to_string(rig.root.join("runs")).unwrap(), "run\n");
             // the audio is removed after an error too
-            assert!(scratch_dirs() <= before);
+            let dir = scratch_of(&rig);
+            assert!(dir.is_absolute() && !dir.exists(), "{dir:?}");
         }
 
         #[test]
@@ -883,10 +933,12 @@ mod tests {
         #[test]
         fn a_cancel_kills_the_helper() {
             let rig = new_rig("cancel");
-            let h = helper(&rig, "echo $$ > \"$HERE/pid\"\nexec sleep 30");
+            let h = helper(
+                &rig,
+                "dirname \"$WAV\" > \"$HERE/dir\"\necho $$ > \"$HERE/pid\"\nexec sleep 30",
+            );
             let asr = CoremlParakeetAsr::new(&h, &rig.model).unwrap();
             let cancel = CancelToken::default();
-            let before = scratch_dirs();
             let began = Instant::now();
             let r = std::thread::scope(|s| {
                 s.spawn(|| {
@@ -911,7 +963,8 @@ mod tests {
                 .unwrap()
                 .success();
             assert!(!alive, "the helper outlived its cancel");
-            assert!(scratch_dirs() <= before);
+            let dir = scratch_of(&rig);
+            assert!(dir.is_absolute() && !dir.exists(), "{dir:?}");
             // a token cancelled beforehand starts nothing
             fs::remove_file(rig.root.join("pid")).unwrap();
             assert_eq!(
@@ -920,6 +973,40 @@ mod tests {
                 MlError::Cancelled
             );
             assert!(!rig.root.join("pid").exists());
+        }
+
+        /// The helper reads the models from disk on every call: a set touched since it
+        /// was verified is verified again first, and one that is no longer the pins never
+        /// reaches the helper.
+        #[test]
+        fn models_changed_after_the_check_are_checked_again() {
+            let rig = new_rig("changed");
+            let h = helper(
+                &rig,
+                &format!("echo run >> \"$HERE/runs\"\nprintf '%s' '{TWO_WORDS}' > \"$OUT\""),
+            );
+            let asr = CoremlParakeetAsr::new(&h, &rig.model).unwrap();
+            let hear = || asr.transcribe(&second(), Flicks::ZERO, &CancelToken::default());
+            let runs =
+                || fs::read_to_string(rig.root.join("runs")).map_or(0, |s| s.lines().count());
+            assert_eq!(hear().unwrap().len(), 2);
+            assert_eq!(runs(), 1);
+            let vocab = rig.model.dir.join("parakeet_vocab.json");
+            // other bytes of the same length
+            fs::write(&vocab, b"[]").unwrap();
+            assert_eq!(
+                hear().unwrap_err(),
+                MlError::Refused(crate::models::NOT_OUR_MODEL)
+            );
+            // a file gone, and a file that is not a pin beside them
+            fs::remove_file(&vocab).unwrap();
+            assert!(matches!(hear(), Err(MlError::ModelMissing(_))));
+            assert_eq!(runs(), 1);
+            // the pins back (a new file: new times), and it hears again
+            fs::write(&vocab, b"{}").unwrap();
+            assert_eq!(hear().unwrap().len(), 2);
+            assert_eq!(hear().unwrap().len(), 2);
+            assert_eq!(runs(), 3);
         }
 
         #[test]
@@ -1011,6 +1098,10 @@ mod tests {
             ));
             let misnamed = rig.root.join("coreml").join("parakeet");
             fs::create_dir_all(&misnamed).unwrap();
+            assert_eq!(
+                rig.model.dir,
+                rig.root.join("coreml").join(FLUIDAUDIO_FOLDER)
+            );
             let misnamed = VerifiedModel {
                 entry: &PARAKEET_TDT_V3_COREML,
                 dir: misnamed,
@@ -1046,14 +1137,13 @@ mod tests {
                     port
                 ),
             );
-            fs::write(rig.model.dir.join("pinned"), b"weights").unwrap();
             let asr = CoremlParakeetAsr::new(&h, &rig.model).unwrap();
             let w = asr
                 .transcribe(&second(), Flicks::ZERO, &CancelToken::default())
                 .unwrap();
             assert_eq!(w[0].text, "did:");
             drop(listener);
-            assert_eq!(fs::read(rig.model.dir.join("pinned")).unwrap(), b"weights");
+            rig.model.verify_again().unwrap();
             assert!(!rig.model.dir.join("x").exists());
             assert!(!rig.root.join("coreml").join("other").exists());
         }
