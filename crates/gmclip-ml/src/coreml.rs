@@ -166,6 +166,7 @@ impl Scratch {
             ));
             // not recursive: a directory someone else made at this name is not used
             let mut b = fs::DirBuilder::new();
+            b.recursive(false);
             #[cfg(unix)]
             std::os::unix::fs::DirBuilderExt::mode(&mut b, 0o700);
             if b.create(&p).is_ok() {
