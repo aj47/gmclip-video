@@ -85,8 +85,9 @@ PLIST
 echo "== ad-hoc codesign (no identity)"
 # the requirement names the bundle id, so privacy grants survive a rebuild
 # the helper first, as its own code; the bundle's seal then covers the signed file
-[ ! -f "$APP/Contents/MacOS/gmclip-asr-coreml" ] || codesign --force --sign - --timestamp=none "$APP/Contents/MacOS/gmclip-asr-coreml"
-codesign --force --deep --sign - --timestamp=none -r='designated => identifier "dev.gmclip.app"' "$APP"
+# (not --deep: it would give the helper the app's requirement, which its identifier fails)
+[ ! -f "$APP/Contents/MacOS/gmclip-asr-coreml" ] || codesign --force --sign - --timestamp=none --identifier dev.gmclip.asr-coreml "$APP/Contents/MacOS/gmclip-asr-coreml"
+codesign --force --sign - --timestamp=none -r='designated => identifier "dev.gmclip.app"' "$APP"
 codesign --verify --deep --strict "$APP"
 (cd "$ROOT" && cargo xt assert-no-dev-bridge "$APP")
 
