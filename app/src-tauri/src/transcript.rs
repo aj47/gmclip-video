@@ -40,6 +40,26 @@ fn plays(doc: &gmclip_model::Doc, cut: Id<Cut>) -> Vec<(String, i64, i64, i64)> 
         .collect()
 }
 
+/// The output frame where the cut plays the word `[start, end)`, −1 when it does not.
+/// `spans` are the cut's parts of the word's video, `(src_in, src_out, start)` sorted by
+/// `src_in`. The part holding the largest share of the word plays it (decision 0040,
+/// `gmclip_core::script::plays_in`, as the words strip and lint decide): ASR times run on
+/// through the silence after a word, so a sentence's last word kept only to its voice
+/// has its middle past the part's end, and a short's parts may overlap in the source.
+/// Judging by the middle alone showed such a word struck while the cut plays it, and its
+/// Restore then failed with "already in the cut".
+fn word_frame(spans: &[(i64, i64, i64)], start: i64, end: i64, fpf: i64) -> i64 {
+    let near: Vec<(i64, i64, i64)> = spans[..spans.partition_point(|s| s.0 < end)]
+        .iter()
+        .filter(|s| s.1 > start)
+        .copied()
+        .collect();
+    let ranges: Vec<(i64, i64)> = near.iter().map(|s| (s.0, s.1)).collect();
+    gmclip_core::script::plays_in(start, end, &ranges)
+        .map(|j| near[j])
+        .map_or(-1, |s| (s.2 + (start.max(s.0) - s.0)) / fpf)
+}
+
 /// The project's videos as the pane's source picker lists them: each analysis owner (a
 /// source, or a same-recording group) with its file name, whether this cut plays it.
 pub fn videos(doc: &gmclip_model::Doc, cut: Id<Cut>) -> Vec<Value> {
@@ -146,14 +166,7 @@ pub fn transcript_view_of(
         text.push(Value::from(w.text.as_str()));
         start_ms.push(Value::from(w.start * 1000 / FLICKS));
         dur_ms.push(Value::from((w.end - w.start).max(0) * 1000 / FLICKS));
-        // The last part starting at or before the word's middle, if it plays the middle.
-        let mid = (w.start + w.end) / 2;
-        let k = spans.partition_point(|s| s.0 <= mid);
-        let f = k
-            .checked_sub(1)
-            .map(|j| spans[j])
-            .filter(|s| mid < s.1)
-            .map_or(-1, |s| (s.2 + (w.start.max(s.0) - s.0)) / fpf);
+        let f = word_frame(&spans, w.start, w.end, fpf);
         frame.push(Value::from(f));
     }
     let lines: Vec<Value> = if t.lines.is_empty() {
@@ -202,4 +215,34 @@ pub fn transcript_view_of(
         "owner": o,
         "videos": vids,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::word_frame;
+    const S: i64 = 705_600_000;
+    const FPF: i64 = S / 30;
+
+    #[test]
+    fn a_kept_word_whose_asr_end_runs_past_the_part_is_played() {
+        // "transcription." heard 10.0–10.6 s, its ASR end runs to 11.6 s through the
+        // silence; the part keeps it to 10.72 s (its voice + 120 ms)
+        let spans = [(5 * S, 10 * S + S * 72 / 100, 0)];
+        assert_eq!(word_frame(&spans, 10 * S, 11 * S + S * 6 / 10, FPF), 150);
+    }
+
+    #[test]
+    fn overlapping_parts_still_play_the_word() {
+        // a hook part inside a longer part, later in the source than the hook ends
+        let spans = [(0, 20 * S, 3 * S), (2 * S, 3 * S, 0)];
+        assert_eq!(word_frame(&spans, 10 * S, 10 * S + S / 2, FPF), 13 * 30);
+    }
+
+    #[test]
+    fn a_struck_word_is_not_played() {
+        let spans = [(0, 5 * S, 0), (8 * S, 12 * S, 5 * S)];
+        assert_eq!(word_frame(&spans, 6 * S, 6 * S + S / 2, FPF), -1);
+        // a sliver under 0.12 s of the word is not playing it
+        assert_eq!(word_frame(&spans, 5 * S - S / 20, 6 * S, FPF), -1);
+    }
 }
