@@ -45,8 +45,7 @@ import { CommentsPanel } from "../components/CommentsPanel";
 import { CommentPins } from "../components/CommentPins";
 import { ThumbPanel } from "../components/ThumbPanel";
 import { longformOpen, projectMapData } from "../streamState";
-import { AgentLayer } from "../components/AgentLayer";
-import { agentEditing, clearPresence, cursors } from "../presence";
+import { agentEditing, clearPresence, lastAgent, nameOf } from "../presence";
 import { askCrop, attempt, cropAsk, cutError, route, cutView, exportAsk, jobs, openCut, saved, say, selectedPart, setHelpOpen, setHistoryOpen, setSelectedPart, viewer } from "../store";
 
 /** The checks that are tidying (Tighten's sweeps), not problems. */
@@ -88,11 +87,10 @@ export function CutView() {
     const p = agentEditing();
     const r = route();
     if (!p || r.view !== "cut" || p !== r.project) return null;
-    // (whichever run committed last: two agents can have cursors on one cut)
-    const last = cursors.filter((c) => c.project === p).reduce<(typeof cursors)[number] | null>((a, c) => (!a || c.editedAt > a.editedAt ? c : a), null);
-    return last?.name ?? v?.agent_working?.identity ?? "An agent";
+    const who = v?.agent_working?.identity;
+    return lastAgent() ?? (who ? nameOf(who) : "An agent");
   };
-  // another cut: its own cursors (a run's place on the last cut means nothing here)
+  // another cut: forget the agent at work on the last one
   createEffect(on(() => { const r = route(); return r.view === "cut" ? `${r.project}/${r.cut}` : ""; }, () => clearPresence(), { defer: true }));
   const onOff = (b: boolean) => (b ? "on" : "off");
   const [cropping, setCroppingRaw] = createSignal(false);
@@ -728,7 +726,6 @@ export function CutView() {
         />
       </Show>
       <Timeline />
-      <AgentLayer />
       <Show when={longformOpen()}>
         <LongformSheet />
       </Show>

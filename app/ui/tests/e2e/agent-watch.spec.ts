@@ -1,7 +1,5 @@
-// Decision 0059: agents at work, drawn. An outside agent's session edits the cut on
-// screen (`dev_agent_tool`, as its connection would): each commit puts that run's cursor,
-// named for the session, on the part it changed with what it did, and a ring on the
-// part; your own edits draw nothing. An agent that passes through a cut that does not
+// Decision 0059 (cursors removed since): an outside agent's session edits the cut on
+// screen (`dev_agent_tool`, as its connection would) and nothing is drawn over it. An agent that passes through a cut that does not
 // plan (it deletes every part, then adds new ones) raises no error: a plain "is
 // mid-edit" line while it works, gone when the cut plans again. One that stops and leaves
 // the cut broken gets the error, once it has been quiet for a while.
@@ -68,60 +66,18 @@ test("an agent's edits are drawn, and its half-made cuts are not errors", async 
     return r.ok!;
   };
 
-  // your own edit draws nothing
-  const layer = page.getByTestId("agent-layer");
-  await bridge("cut_set", { cut, notes: "mine" }, p.id);
-  await expect(layer).toHaveAttribute("data-cursors", "0");
-  as_of = (await parts()).as_of;
-
-  // the agent splits the part: its cursor, named for the session, on what it changed
+  // the agent edits the cut on screen: the cut follows, and nothing is drawn over it
   const first = (await parts()).parts[0]!.id;
   const made = (await run("part_split", { part: first, at: 30 * S })).output as { id: string };
-  // (the ring first: it is only there for a moment)
-  await expect(page.locator(`[data-testid="agent-ring"][data-entity="part:${made.id}"]`)).toHaveAttribute("data-op", "create");
-  const cursor = page.getByTestId("agent-cursor");
-  await expect(cursor).toHaveCount(1);
-  await expect(cursor).toHaveAttribute("data-label", "Split");
-  await expect(cursor).toHaveAttribute("data-name", "thread-a");
-  await expect(cursor).toContainText("thread-a");
-  expect([`part:${first}`, `part:${made.id}`]).toContain(await cursor.getAttribute("data-target"));
-  // on the parts lane, inside the timeline
-  const lanes = (await page.getByTestId("timeline-body").boundingBox())!;
-  await expect.poll(async () => {
-    const b = await cursor.boundingBox();
-    return !!b && b.y >= lanes.y - 4 && b.y <= lanes.y + lanes.height && b.x >= lanes.x;
-  }).toBe(true);
-  // the layer never takes the pointer: the part under the cursor is still yours to click
-  const at = (await cursor.boundingBox())!;
-  await page.mouse.click(at.x + 3, at.y + 3);
-  await expect(page.getByText(/^Part \d/i).first()).toBeVisible();
-
-  // a trim says which edge; a delete leaves an outline where the part was
   for (const t of [50, 40, 20, 10]) await run("part_split", { part: t > 30 ? made.id : first, at: t * S });
   let now = await parts();
   as_of = now.as_of;
   await run("part_trim", { part: now.parts[1]!.id, src_in: 12 * S });
-  await expect(cursor).toHaveAttribute("data-label", "Trim");
-  await expect(cursor).toHaveAttribute("data-target", `part:${now.parts[1]!.id}`);
   await run("part_delete", { part: now.parts[3]!.id });
-  await expect(cursor).toHaveAttribute("data-label", "Delete");
-  await run("part_reorder", { part: now.parts[5]!.id, after: null });
   await run("cut_set", { cut, title: "Agent cut" });
   await expect(page.getByTestId("cut-title")).toHaveText("Agent cut");
-  await expect(cursor).toHaveAttribute("data-changes", "9");
   await expect(page.getByTestId("agent-working")).toBeVisible();
-
-  // a second session is a second cursor, in its own name, on what it changed
-  now = await parts();
-  const other = await bridge("dev_agent_tool", { session: "thread-b", tool: "command_run", args: { project: p.id, command: "part_trim", args: { part: now.parts[4]!.id, src_out: now.parts[4]!.src_out - 2 * S }, base: { as_of: now.as_of } } });
-  expect((other.output as Tool).ok, JSON.stringify(other)).toBeTruthy();
-  if (pace) await page.waitForTimeout(pace);
-  await expect(cursor).toHaveCount(2);
-  const b = page.locator('[data-testid="agent-cursor"][data-name="thread-b"]');
-  await expect(b).toHaveAttribute("data-target", `part:${now.parts[4]!.id}`);
-  await expect(b).toHaveAttribute("data-changes", "1");
-  await expect(page.locator('[data-testid="agent-cursor"][data-name="thread-a"]')).toHaveAttribute("data-changes", "9");
-  expect(await b.evaluate((el) => getComputedStyle(el).getPropertyValue("--agent-hue"))).not.toBe(await page.locator('[data-testid="agent-cursor"][data-name="thread-a"]').evaluate((el) => getComputedStyle(el).getPropertyValue("--agent-hue")));
+  await expect(page.locator('[data-testid="agent-cursor"], [data-testid="agent-layer"]')).toHaveCount(0);
 
   // it empties the cut and builds it again: said plainly, never an error
   now = await parts();
