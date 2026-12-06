@@ -179,6 +179,26 @@ export function Transcript() {
     }
     return startsAt(xs);
   });
+  // A chip opens its cut on a plain, deliberate click only. The chips sit in the words'
+  // flow, so a ⇧/⌥-click extending a selection could land on one, and an edit (a cut, a
+  // restore, the overlay re-read after it) puts new chips where the words were, under a
+  // pointer that was about to click a word: either way the cut on screen changed under
+  // the human (a short left mid-edit for another one).
+  let shiftedAt = 0;
+  createEffect(on([trData, overlay, chips], () => (shiftedAt = performance.now()), { defer: true }));
+  let chipDownAt = 0;
+  const CHIP_SETTLE_MS = 700;
+  const chipClick = (e: MouseEvent, c: CoverageRow, lineStart: number) => {
+    if (e.shiftKey || e.altKey || e.metaKey || e.ctrlKey) {
+      // part of a selection: ⇧ extends it to the line the chip heads
+      if (e.shiftKey && anchor() !== null) setFocus(lineStart);
+      return;
+    }
+    // (a pointer's click, not Enter or Space on a focused chip: those have no detail)
+    if (e.detail > 0 && chipDownAt - shiftedAt < CHIP_SETTLE_MS) return;
+    const v = cutView();
+    if (v && c.cut !== v.cut) void openCut(v.project, c.cut);
+  };
   const [expanded, setExpanded] = createSignal<Set<number>>(new Set());
   const collapse = createMemo(() => {
     const t = d();
@@ -938,7 +958,7 @@ export function Transcript() {
                 <span class="tr-t" aria-hidden="true">{l.t}</span>
                 <For each={chips().get(l.a) ?? []}>
                   {(c) => (
-                    <button type="button" class={`cov-chip ${c.kind}`} aria-label={`Used by “${c.title}” — open it`} data-tip={`Used by the ${c.kind === "long" ? "long video" : "short"} “${c.title}” — open it`} data-testid="coverage-chip" onClick={() => { const v = cutView(); if (v) void openCut(v.project, c.cut); }}>
+                    <button type="button" class={`cov-chip ${c.kind}`} aria-label={`Used by “${c.title}” — open it`} data-tip={`Used by the ${c.kind === "long" ? "long video" : "short"} “${c.title}” — open it`} data-testid="coverage-chip" onPointerDown={() => (chipDownAt = performance.now())} onClick={(e) => chipClick(e, c, l.a)}>
                       <span aria-hidden="true">{c.kind === "long" ? "▭" : "▯"}</span>
                       <span class="cov-name">{c.title}</span>
                     </button>
