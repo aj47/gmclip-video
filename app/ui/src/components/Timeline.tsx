@@ -468,6 +468,24 @@ export function Timeline() {
     return { x: box.left + a, y: ty, w: Math.max(off ? 0 : 2, b - a), h: Math.max(0, Math.min(h, box.bottom - ty)), off };
   }));
 
+  // The Timeline stays mounted across cuts: another cut opens at fit, from its start.
+  // (A scroll kept from a longer cut, past this one's end, drew no parts at all.)
+  createEffect(on(() => cutView() && `${cutView()!.project}/${cutView()!.cut}`, () => {
+    setPxPerFrame(null);
+    setScroll(0);
+    setOvScroll(0);
+  }, { defer: true }));
+  // The cut got shorter or the lanes wider: a zoom below fit is fit, and the scroll stays
+  // within the cut.
+  createEffect(() => {
+    const v = cutView();
+    void laneW();
+    if (!v) return;
+    const z = pxPerFrame();
+    if (z !== null && z <= fitPx(v) + 1e-9) setPxPerFrame(null);
+    const m = maxScroll();
+    if (scroll() > m) setScroll(m);
+  });
   const zoom = (factor: number) => zoomTo(ppf() * factor);
   // the topic lane (and anything else drawn beside the canvas) follows this mapping
   createEffect(() => {

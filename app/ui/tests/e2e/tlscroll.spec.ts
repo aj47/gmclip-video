@@ -1,7 +1,7 @@
 // Moving through time without a sideways wheel: the plain wheel over the parts scrolls
 // time, ⇧-wheel too, a middle-button drag pans, and the scrollbar under the lanes drags
 // and jumps on a click on its track.
-import { expect, test } from "@playwright/test";
+import { expect, test, type Page } from "@playwright/test";
 import { copyFileSync, existsSync, mkdtempSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -9,6 +9,17 @@ import { STATE } from "./global-setup";
 import { labMedia } from "./lab";
 
 const VIDEO = labMedia("h79/h79-v4.mp4");
+const SEC = 705_600_000;
+
+type Bridge = (command: string, args: Record<string, unknown>, project?: string) => Promise<{ ok: boolean; output?: unknown; error?: unknown }>;
+async function bridge<T>(page: Page, command: string, args: Record<string, unknown>, project?: string): Promise<T> {
+  const r = await page.evaluate(
+    ([c, a, p]) => (globalThis as unknown as { __gmclipBridgeCall: Bridge }).__gmclipBridgeCall(c, a, p),
+    [command, args, project] as [string, Record<string, unknown>, string | undefined],
+  );
+  if (!r.ok) throw new Error(`${command}: ${JSON.stringify(r.error)}`);
+  return r.output as T;
+}
 
 test.skip(!!process.env.GMCLIP_S2A, "GMCLIP_S2A runs the S2a spec on its own");
 test.skip(!existsSync(VIDEO), "no test video on this machine");
@@ -77,5 +88,21 @@ test("wheel, ⇧-wheel, middle drag and the scrollbar move through time", async 
   await page.mouse.move(th.x + th.width / 2 + 100, th.y + th.height / 2, { steps: 5 });
   await page.mouse.up();
   await expect.poll(scroll).toBeGreaterThan(0);
+
+  // another, shorter cut opens at fit from its start: the long cut's zoom and scroll
+  // (past the short one's end) once left its timeline with no parts drawn
+  const open = await bridge<{ id: string; name: string }[]>(page, "project_list_open", {});
+  const p = open.find((x) => x.name.includes("tlscroll"))!;
+  const st = await bridge<{ sources: { source: string }[] }>(page, "analysis_status", {}, p.id);
+  const cut = (await bridge<{ cut: string }>(page, "cut_create", { title: "tlscroll short" }, p.id)).cut;
+  await bridge(page, "part_add", { cut, media: { source: st.sources[0]!.source }, src_in: 3 * SEC, src_out: 6 * SEC }, p.id);
+  await bridge(page, "caption_set", { cut, enabled: false }, p.id);
+  await bridge(page, "framing_create", { cut, name: "16:9", w: 1280, h: 720, fps: { num: 30, den: 1 } }, p.id);
+  await page.mouse.click(tb.x + tb.width - 2, tb.y + tb.height / 2); // the long cut's end
+  await expect.poll(scroll).toBeGreaterThan(0);
+  await page.getByTestId("map-short").filter({ hasText: "tlscroll short" }).locator(".map-open").click();
+  await expect(page.getByTestId("cut-title")).toHaveText("tlscroll short");
+  await expect.poll(scroll).toBe(0);
+  await expect(bar.locator(".tl-hscroll-thumb")).toHaveCount(0);
   expect(errors).toEqual([]);
 });
