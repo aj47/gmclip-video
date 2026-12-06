@@ -1,6 +1,8 @@
 # 0059 — Agents at work, drawn: a cursor per run from its commits, and half-made cuts that are not errors
 
-Date: 2026-11-24 · Decided by: agent (go from AJ on 2026-11-24: "i want gmclip to be able to work like shown in this video … with the cursors and stuff and not break or show errors while the agent is working") · Status: adopted
+Date: 2026-11-24 · Decided by: agent (go from AJ on 2026-11-24: "i want gmclip to be able to work like shown in this video … with the cursors and stuff and not break or show errors while the agent is working") · Status: cursors withdrawn 2026-12-06 (the mid-edit rule stays)
+
+> **2026-12-06, AJ:** the cursors and rings were "not helpful and distracting". `AgentLayer.tsx`, the locators and the cursor state are gone; `presence.ts` keeps only the 4 s mid-edit rule below (a half-made cut is not an error) and the last run's name for its line.
 
 ## Context
 AJ pointed at Editroom's launch video (robbietilton/Editroom, MIT): a dimmed window, dashed outlines where clips will land, then some twenty coloured cursors placing, trimming and grading at once. Its source says what that is. `Magic/AutoPlanner.swift` picks the shots with frame scores and beat detection ("no network and no key"), the whole plan exists before anything moves, and `Magic/MagicShow.swift` then "plays an edit plan as a swarm of cursors: each edit is handed to one of many fake cursors", 14 to 64 of them, stretched to last about 7 s, with input locked. An outside agent over MCP gets one cursor, and its tool call waits for the animation. The edits and the single undo step are real; the count of cursors, their timing and the "thinking" are a show.
